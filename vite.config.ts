@@ -37,7 +37,8 @@ export default defineConfig({
           }
           if (
             normalized.includes('/src/data/sandbox') ||
-            normalized.includes('/src/data/courses')
+            normalized.includes('/src/data/courses') ||
+            normalized.includes('/src/data/i18n')
           ) {
             return 'curriculum-data';
           }

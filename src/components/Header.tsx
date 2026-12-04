@@ -27,6 +27,7 @@ interface HeaderProps {
   onToggleLocale: () => void;
   onToggleCurrency: () => void;
   onToggleTheme: () => void;
+  onToggleShortcuts?: () => void;
 }
 
 export function Header({
@@ -41,6 +42,7 @@ export function Header({
   onToggleLocale,
   onToggleCurrency,
   onToggleTheme,
+  onToggleShortcuts,
 }: HeaderProps) {
   const copy = tCopy(locale);
 
@@ -193,6 +195,19 @@ export function Header({
           >
             {currency === 'VND' ? 'VNĐ' : 'USD'}
           </button>
+
+          {onToggleShortcuts && (
+            <button
+              type="button"
+              data-testid="shortcut-legend-trigger"
+              onClick={onToggleShortcuts}
+              aria-label={locale === 'vi' ? 'Phím tắt Studio (?)' : 'Studio keyboard shortcuts (?)'}
+              title={locale === 'vi' ? 'Phím tắt Studio (?)' : 'Studio shortcuts (?)'}
+              className="hidden h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] font-code text-xs font-bold text-blue-700 transition-colors hover:border-blue-700/60 sm:flex dark:text-blue-400"
+            >
+              ?
+            </button>
+          )}
 
           <button
             type="button"

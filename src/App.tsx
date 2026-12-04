@@ -30,7 +30,12 @@ import {
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { CatalogSection } from './components/CatalogSection';
+import { StudioShortcutLegend } from './components/StudioShortcutLegend';
 import { CheckCircleIcon, RotateIcon, SolarisMark } from './components/Icons';
+import {
+  STUDIO_EVENTS,
+  shouldIgnoreKeyboardEvent,
+} from './engines/studioRuntime';
 
 // Route-level React.lazy code-splitting keeps initial entry JS ultra-lean
 const AlgorithmVisualizerLab = lazy(() => import('./components/AlgorithmVisualizerLab'));
@@ -111,8 +116,14 @@ export function App() {
   const [certCourseId, setCertCourseId] = useState<string>(COURSES[0]?.id ?? 'dotnet-10');
   const [initialVerifyQuery, setInitialVerifyQuery] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
+  const [shortcutLegendOpen, setShortcutLegendOpen] = useState<boolean>(false);
+  const activeTabRef = useRef<WorkspaceTab>(activeTab);
   const toastTimerRef = useRef<number | null>(null);
   const hasHydratedIdbRef = useRef(false);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
 
   const notify = (message: string) => {
     setToast(message);
@@ -159,6 +170,63 @@ export function App() {
       // Ignore storage errors
     }
   }, [locale, currency, theme]);
+
+  // Wave 9 VIP Pro Studio Global Keyboard Shortcuts (preserves SM-2 FlashcardTrainer Space flip!)
+  useEffect(() => {
+    const tabHotkeys: Record<string, WorkspaceTab> = {
+      '1': 'catalog',
+      '2': 'algorithms',
+      '3': 'system-design',
+      '4': 'sandbox',
+      '5': 'flashcards',
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShortcutLegendOpen((open) => (open ? false : open));
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        shouldIgnoreKeyboardEvent(
+          target,
+          e.key,
+          e.ctrlKey || e.metaKey || e.altKey
+        )
+      ) {
+        return;
+      }
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutLegendOpen((open) => !open);
+        return;
+      }
+      const mappedTab = tabHotkeys[e.key];
+      if (mappedTab) {
+        e.preventDefault();
+        setActiveTab(mappedTab);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (e.code === 'Space' || e.key === ' ') {
+        if (activeTabRef.current === 'flashcards') return;
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent(STUDIO_EVENTS.toggleSim));
+        return;
+      }
+      const lower = e.key.toLowerCase();
+      if (lower === 'r') {
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent(STUDIO_EVENTS.resetCamera));
+        return;
+      }
+      if (lower === 'l') {
+        e.preventDefault();
+        setLocale((prev) => (prev === 'en' ? 'vi' : 'en'));
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
 
   const copy = tCopy(locale);
 
@@ -358,6 +426,7 @@ export function App() {
         onToggleLocale={() => setLocale((l) => (l === 'en' ? 'vi' : 'en'))}
         onToggleCurrency={() => setCurrency((c) => (c === 'VND' ? 'USD' : 'VND'))}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onToggleShortcuts={() => setShortcutLegendOpen((prev) => !prev)}
       />
 
       <main className="flex-1">
@@ -479,6 +548,12 @@ export function App() {
           </button>
         </div>
       </footer>
+
+      <StudioShortcutLegend
+        open={shortcutLegendOpen}
+        locale={locale}
+        onClose={() => setShortcutLegendOpen(false)}
+      />
 
       {/* Toast Notification */}
       {toast && (

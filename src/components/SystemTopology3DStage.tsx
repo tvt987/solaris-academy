@@ -17,6 +17,14 @@ import {
   type NormalizedTopology3DConfig,
   type TopologyTierId,
 } from '../engines/systemTopology3dEngine';
+import {
+  STUDIO_EVENTS,
+  clampFrameDelta,
+  createFpsTelemetryTracker,
+  createRafLifecycleController,
+  resolveMotionScale,
+  smoothExpAlpha,
+} from '../engines/studioRuntime';
 import type { Locale } from '../types/lms';
 import { BoltIcon, NetworkScaleIcon, ShieldCheckIcon } from './Icons';
 
@@ -49,14 +57,31 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
   const [config, setConfig] = useState<NormalizedTopology3DConfig>(DEFAULT_TOPOLOGY_3D_CONFIG);
   const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('isometric');
   const [selectedTier, setSelectedTier] = useState<TopologyTierId>('sharded_db');
+  const [simPaused, setSimPaused] = useState<boolean>(false);
 
+  const stageRootRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const simPausedRef = useRef<boolean>(false);
+  const reducedMotionRef = useRef<boolean>(false);
+  const fpsTextRef = useRef<HTMLSpanElement | null>(null);
+  const fpsDotRef = useRef<HTMLSpanElement | null>(null);
+  const resetOrbitRef = useRef<(() => void) | null>(null);
   const telemetry = useMemo(() => computeTopologyTelemetry(config), [config]);
 
   const stateRef = useRef({ telemetry, cameraPreset, selectedTier });
   useEffect(() => {
     stateRef.current = { telemetry, cameraPreset, selectedTier };
   }, [telemetry, cameraPreset, selectedTier]);
+
+  useEffect(() => {
+    simPausedRef.current = simPaused;
+    if (fpsTextRef.current && simPaused) {
+      fpsTextRef.current.textContent = locale === 'vi' ? 'TẠM DỪNG' : 'PAUSED';
+    }
+    if (fpsDotRef.current) {
+      fpsDotRef.current.style.backgroundColor = simPaused ? '#f59e0b' : '#10b981';
+    }
+  }, [simPaused, locale]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -272,21 +297,66 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
     const colAmber = new THREE.Color('#d97706');
     const colCrimson = new THREE.Color('#dc2626');
     const colOffline = new THREE.Color('#64748b');
+    const colFull = new THREE.Color('#2563eb');
     const camTarget = new THREE.Vector3(0, 0.85, -0.25);
     const desiredCamPos = new THREE.Vector3();
     const desiredLook = new THREE.Vector3();
 
     let rafId = 0;
     let prev = performance.now();
+    let simElapsedSec = 0;
+    const lifecycle = createRafLifecycleController(!document.hidden, true);
+    const fpsTracker = createFpsTelemetryTracker(500);
+
+    // Respect OS prefers-reduced-motion dynamically
+    const motionMql =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    reducedMotionRef.current = motionMql ? motionMql.matches : false;
+    const handleReducedMotionChange = (ev: MediaQueryListEvent) => {
+      reducedMotionRef.current = ev.matches;
+    };
+    motionMql?.addEventListener?.('change', handleReducedMotionChange);
+
+    // Wire VIP Pro Studio Play/Pause (Space) & Reset Camera (R) hotkeys
+    resetOrbitRef.current = () => {
+      orbitYaw = 0;
+      setCameraPreset('isometric');
+    };
+    const handleStudioToggleSim = () => {
+      setSimPaused((p) => !p);
+    };
+    const handleStudioResetCam = () => {
+      resetOrbitRef.current?.();
+    };
+    window.addEventListener(STUDIO_EVENTS.toggleSim, handleStudioToggleSim);
+    window.addEventListener(STUDIO_EVENTS.resetCamera, handleStudioResetCam);
 
     const animate = (now: number) => {
+      if (!lifecycle.shouldRun()) {
+        rafId = 0;
+        return;
+      }
       rafId = window.requestAnimationFrame(animate);
-      const dt = Math.min(0.05, (now - prev) / 1000);
+      const rawFrameMs = now - prev;
+      const dt = clampFrameDelta(now, prev, 0.05);
       prev = now;
+      const motionScale = resolveMotionScale(reducedMotionRef.current, simPausedRef.current);
+      const simDt = dt * motionScale;
+      simElapsedSec += simDt;
+
+      // Throttled 500ms Live FPS / Frame-Time update via DOM ref (zero 60Hz React re-renders)
+      const fpsSnap = fpsTracker.recordFrame(rawFrameMs, now);
+      if (fpsSnap && fpsTextRef.current && !simPausedRef.current) {
+        fpsTextRef.current.textContent = reducedMotionRef.current
+          ? `${fpsSnap.label} · RM`
+          : fpsSnap.label;
+      }
 
       const { telemetry: tel, cameraPreset: camId, selectedTier: selTier } = stateRef.current;
 
-      // Camera smooth preset + drag yaw
+      // Frame-rate-independent smooth camera preset + drag yaw
       const pose = CAMERA_PRESETS[camId];
       const cosY = Math.cos(orbitYaw);
       const sinY = Math.sin(orbitYaw);
@@ -296,12 +366,13 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
         -pose.position.x * sinY + pose.position.z * cosY
       );
       desiredLook.set(pose.target.x, pose.target.y, pose.target.z);
-      camera.position.lerp(desiredCamPos, Math.min(1, dt * 4.5));
-      camTarget.lerp(desiredLook, Math.min(1, dt * 4.5));
+      const camAlpha = smoothExpAlpha(5.0, dt);
+      camera.position.lerp(desiredCamPos, camAlpha);
+      camTarget.lerp(desiredLook, camAlpha);
       camera.lookAt(camTarget);
 
       // Update 5 Tiers: blade height rise + CPU thermal color
-      const lerpK = Math.min(1, dt * 7);
+      const lerpK = smoothExpAlpha(7.0, dt);
       for (const tier of tel.tiers) {
         const vis = tierVisuals.get(tier.id);
         if (!vis) continue;
@@ -320,7 +391,9 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
         vis.beaconMat.color.copy(statusColor);
         vis.beaconMat.emissive.copy(statusColor);
         vis.beaconMat.emissiveIntensity =
-          tier.status === 'saturated' ? 0.85 + Math.sin(now * 0.012) * 0.35 : 0.45;
+          tier.status === 'saturated'
+            ? 0.85 + Math.sin(simElapsedSec * 12) * (reducedMotionRef.current ? 0.08 : 0.35)
+            : 0.45;
         vis.baseMat.color.set(tier.id === selTier ? '#0f172a' : '#334155');
 
         const visibleBlades = Math.min(MAX_RENDER_BLADES, tier.activeNodes);
@@ -345,11 +418,11 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
       const { cacheHit, fullStack } = tel.packetPlan.streams;
       const cacheCount = Math.min(100, cacheHit.activeCount);
       const fullCount = Math.min(MAX_PACKET_INSTANCES - cacheCount, fullStack.activeCount);
-      const fullColor = new THREE.Color(fullStack.colorHex);
+      colFull.set(fullStack.colorHex);
 
       for (let i = 0; i < MAX_PACKET_INSTANCES; i += 1) {
         if (i < cacheCount) {
-          const nextPhase = ((pktPhases[i] ?? 0) + dt * cacheHit.speedUnitsPerSec) % 1;
+          const nextPhase = ((pktPhases[i] ?? 0) + simDt * cacheHit.speedUnitsPerSec) % 1;
           pktPhases[i] = nextPhase;
           const pt = sampleWaypoints(cacheHit.waypoints, nextPhase);
           dummy.position.set(pt.x, pt.y + 0.15, pt.z);
@@ -358,14 +431,14 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
           pktMesh.setMatrixAt(i, dummy.matrix);
           pktMesh.setColorAt(i, colEmerald);
         } else if (i < cacheCount + fullCount) {
-          const nextPhase = ((pktPhases[i] ?? 0) + dt * fullStack.speedUnitsPerSec) % 1;
+          const nextPhase = ((pktPhases[i] ?? 0) + simDt * fullStack.speedUnitsPerSec) % 1;
           pktPhases[i] = nextPhase;
           const pt = sampleWaypoints(fullStack.waypoints, nextPhase);
           dummy.position.set(pt.x, pt.y + 0.15, pt.z);
           dummy.scale.setScalar(1.08);
           dummy.updateMatrix();
           pktMesh.setMatrixAt(i, dummy.matrix);
-          pktMesh.setColorAt(i, fullColor);
+          pktMesh.setColorAt(i, colFull);
         } else {
           dummy.position.set(0, -10, 0);
           dummy.scale.setScalar(0.001);
@@ -389,7 +462,7 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
           const seedX = sparkSeeds[i * 3] ?? 0;
           const seedY = sparkSeeds[i * 3 + 1] ?? 0;
           const seedZ = sparkSeeds[i * 3 + 2] ?? 0;
-          const phase = (now * 0.0018 * (0.8 + em.intensity) + seedY) % 1;
+          const phase = (simElapsedSec * 1.8 * (0.8 + em.intensity) + seedY) % 1;
           const sx = em.origin.x + seedX * (1.2 + phase * 1.4);
           const sy = em.origin.y + phase * (2.6 * em.intensity);
           const sz = em.origin.z + seedZ * (1.2 + phase * 1.4);
@@ -405,14 +478,80 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
       renderer.render(scene, camera);
     };
 
-    rafId = window.requestAnimationFrame(animate);
+    const startLoop = () => {
+      if (!lifecycle.shouldRun() || rafId !== 0) return;
+      prev = performance.now();
+      fpsTracker.reset(prev);
+      rafId = window.requestAnimationFrame(animate);
+    };
+
+    const stopLoop = () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (fpsTextRef.current && !lifecycle.shouldRun()) {
+        fpsTextRef.current.textContent = 'IDLE · 0% GPU';
+      }
+    };
+
+    const syncLoopState = () => {
+      if (lifecycle.shouldRun()) {
+        startLoop();
+      } else {
+        stopLoop();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      lifecycle.setTabVisible(!document.hidden);
+      syncLoopState();
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (!entry) return;
+          lifecycle.setInViewport(entry.isIntersecting);
+          syncLoopState();
+        },
+        { threshold: 0.05 }
+      );
+      intersectionObserver.observe(stageRootRef.current ?? container);
+    }
+
+    syncLoopState();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      lifecycle.markDisposed();
+      stopLoop();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      intersectionObserver?.disconnect();
+      motionMql?.removeEventListener?.('change', handleReducedMotionChange);
+      window.removeEventListener(STUDIO_EVENTS.toggleSim, handleStudioToggleSim);
+      window.removeEventListener(STUDIO_EVENTS.resetCamera, handleStudioResetCam);
+      resetOrbitRef.current = null;
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
+      scene.traverse((obj) => {
+        if (
+          obj instanceof THREE.Mesh ||
+          obj instanceof THREE.Line ||
+          obj instanceof THREE.Points
+        ) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material?.dispose();
+          }
+        }
+      });
       baseGeo.dispose();
       bladeGeo.dispose();
       beaconGeo.dispose();
@@ -450,18 +589,51 @@ export default function SystemTopology3DStage({ locale }: SystemTopology3DStageP
 
   return (
     <div
+      ref={stageRootRef}
       data-testid="solaris-3d-topology-stage"
       className="sol-card overflow-hidden rounded-2xl border border-[var(--sol-border-strong)]"
     >
       {/* Top Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sol-border)] bg-[var(--sol-bg)] px-4 py-2.5">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <NetworkScaleIcon className="h-4 w-4 text-blue-700 dark:text-blue-400" />
           <span className="font-code text-[11px] font-bold uppercase tracking-wider text-[var(--sol-text)]">
             {locale === 'vi'
               ? 'SA BÀN KIẾN TRÚC PHÂN TÁN 3D · THREE.JS v4.0'
               : '3D DISTRIBUTED TOPOLOGY SANDBOX · THREE.JS v4.0'}
           </span>
+
+          {/* Wave 9 Throttled 500ms Live FPS / Frame-Time Telemetry Pill (Zero 60Hz Re-renders) */}
+          <div
+            data-testid="stage-fps-pill"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-2 py-0.5 font-code text-[9.5px] font-bold text-[var(--sol-text-secondary)]"
+            title={locale === 'vi' ? 'Space: Dừng/Chạy · R: Đặt lại Camera' : 'Space: Pause/Play · R: Reset Camera'}
+          >
+            <span
+              ref={fpsDotRef}
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{ backgroundColor: simPaused ? '#f59e0b' : '#10b981' }}
+            />
+            <span ref={fpsTextRef}>60 FPS · 16.7ms</span>
+            <button
+              type="button"
+              data-testid="stage-toggle-sim"
+              onClick={() => setSimPaused((p) => !p)}
+              aria-label={simPaused ? 'Resume 3D topology' : 'Pause 3D topology'}
+              className="ml-0.5 cursor-pointer rounded border border-[var(--sol-border-strong)] bg-[var(--sol-bg)] px-1 text-[8.5px] font-bold uppercase text-[var(--sol-text)] transition-colors hover:border-blue-600"
+            >
+              {simPaused ? (locale === 'vi' ? 'Chạy' : 'Play') : (locale === 'vi' ? 'Dừng' : 'Pause')}
+            </button>
+            <button
+              type="button"
+              data-testid="stage-reset-camera"
+              onClick={() => resetOrbitRef.current?.()}
+              aria-label={locale === 'vi' ? 'Đặt lại camera 3D (R)' : 'Reset 3D camera (R)'}
+              className="cursor-pointer rounded border border-[var(--sol-border-strong)] bg-[var(--sol-bg)] px-1 text-[8.5px] font-bold uppercase text-blue-700 transition-colors hover:border-blue-600 dark:text-blue-400"
+            >
+              R
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
