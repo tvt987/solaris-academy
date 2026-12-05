@@ -410,12 +410,12 @@ export function App() {
         {deepMounted ? (
           <Suspense
             fallback={
-              <div id="workbench-deep-section" className="mx-auto min-h-[680px] max-w-7xl px-4 py-14 sm:px-6">
+              <div id="workbench-deep-section" className="mx-auto min-h-[1020px] max-w-7xl px-4 py-14 sm:px-6">
                 <div className="sol-card flex flex-col items-center justify-center rounded-2xl p-10 text-center">
                   <p className="font-code text-xs font-semibold text-[var(--sol-text-muted)]">
                     {isVi
-                      ? 'Đang nạp Phòng Lab Học Thuật Oxford...'
-                      : 'Loading Oxford Deep Engineering Workbench...'}
+                      ? 'Đang nạp Phòng Lab Kỹ Sư Solaris...'
+                      : 'Loading Solaris Deep Engineering Workbench...'}
                   </p>
                 </div>
               </div>
