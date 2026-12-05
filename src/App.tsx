@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { CheckCircleIcon, RotateIcon, SolarisMark } from './components/Icons';
@@ -113,18 +113,30 @@ export function App() {
     activeTabRef.current = activeTab;
   }, [activeTab]);
 
-  // Strictly defer workbench-deep chunk past T=0: mount on scroll, simulator, or explicit tab click
+  // Wave 14 Anti-Lag: idle prefetch AFTER T=0 paint + 280ms post-scroll settle mount via startTransition
   useEffect(() => {
     if (deepMounted) return;
+    let settleTimer = 0;
+    const prefetchTimer = window.setTimeout(() => {
+      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
+      const run = () => { void import('./components/WorkbenchDeep').catch(() => {}); };
+      if (ric) ric(run, { timeout: 2400 });
+      else run();
+    }, 1800);
     const onScroll = () => {
       if (window.scrollY > 24) {
-        setDeepMounted(true);
+        if (settleTimer) window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(() => {
+          startTransition(() => setDeepMounted(true));
+        }, 280);
       }
     };
-    const onMountEvent = () => setDeepMounted(true);
+    const onMountEvent = () => startTransition(() => setDeepMounted(true));
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
     return () => {
+      window.clearTimeout(prefetchTimer);
+      if (settleTimer) window.clearTimeout(settleTimer);
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
     };
