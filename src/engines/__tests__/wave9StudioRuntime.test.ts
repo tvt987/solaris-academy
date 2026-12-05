@@ -11,7 +11,7 @@ import {
 
 const SOURCE_MODULES = import.meta.glob<string>(
   ['../../**/*.ts', '../../**/*.tsx', '!../../**/*.test.ts'],
-  { query: '?raw', eager: true, import: 'default' }
+  { query: '?raw', eager: true, import: 'default' },
 );
 
 const INDEX_HTML_MODULES = import.meta.glob<string>('../../../index.html', {
@@ -27,7 +27,7 @@ async function readTextAsset(relativePath: string): Promise<string> {
   return fsMod.readFileSync(new URL(relativePath, import.meta.url), 'utf-8');
 }
 
-describe('Wave 9 VIP Pro Ultra — Solaris Academy Studio Runtime & 60/120Hz Smoothness', () => {
+describe('Solaris Academy Studio Runtime & Wave 11-14 Hardening Gates', () => {
   it('clamps frame delta cleanly across 60Hz, 120Hz, negative jumps & tab-switch spikes', () => {
     expect(clampFrameDelta(1016.67, 1000)).toBeCloseTo(0.01667, 4);
     expect(clampFrameDelta(1008.33, 1000)).toBeCloseTo(0.00833, 4);
@@ -86,31 +86,48 @@ describe('Wave 9 VIP Pro Ultra — Solaris Academy Studio Runtime & 60/120Hz Smo
     expect(shouldIgnoreKeyboardEvent({ tagName: 'BODY' }, ' ', false)).toBe(false);
   });
 
-  it('enforces Wave 9 rAF visibilitychange + IntersectionObserver + reduced-motion + FPS pill in 3D stage', () => {
-    const stageEntry = Object.entries(SOURCE_MODULES).find(([file]) =>
-      file.endsWith('SystemTopology3DStage.tsx')
-    );
-    const stageSrc = stageEntry?.[1] ?? '';
-    expect(stageSrc).toContain('visibilitychange');
-    expect(stageSrc).toContain('document.hidden');
-    expect(stageSrc).toContain('IntersectionObserver');
-    expect(stageSrc).toContain('threshold: 0.05');
-    expect(stageSrc).toContain('prefers-reduced-motion: reduce');
-    expect(stageSrc).toContain('createFpsTelemetryTracker(500)');
-    expect(stageSrc).toContain('stage-fps-pill');
-    expect(stageSrc).toContain('Math.min(window.devicePixelRatio || 1, 2)');
+  it('enforces Wave 11-14 WebGL2 fenceSync, preserveDrawingBuffer:false, ClientPerfTelemetryGuard & 5-ray LOS', () => {
+    const stageUiSrc =
+      Object.entries(SOURCE_MODULES).find(([file]) =>
+        file.endsWith('SystemTopology3DStage.tsx'),
+      )?.[1] ?? '';
+    const runtimeSrc =
+      Object.entries(SOURCE_MODULES).find(([file]) =>
+        file.endsWith('oxfordAtriumStageRuntime.ts'),
+      )?.[1] ?? '';
+
+    expect(stageUiSrc).toContain('stage-fps-pill');
+    expect(runtimeSrc).toContain('preserveDrawingBuffer: false');
+    expect(runtimeSrc).toContain('fenceSync');
+    expect(runtimeSrc).toContain('clientWaitSync');
+    expect(runtimeSrc).toContain('ClientPerfTelemetryGuard');
+    expect(runtimeSrc).toContain('skipFirstN: 5');
+    expect(runtimeSrc).toContain('visibilitychange');
+    expect(runtimeSrc).toContain('document.hidden');
+    expect(runtimeSrc).toContain('IntersectionObserver');
+    expect(runtimeSrc).toContain('threshold: 0.05');
+    expect(runtimeSrc).toContain('prefers-reduced-motion: reduce');
+    expect(runtimeSrc).toContain('heroLineOfSightClear');
+    expect(runtimeSrc).not.toContain('PointLight');
   });
 
-  it('enforces Wave 9 CSS smoothness rules & zero unsafe-eval CSP', async () => {
+  it('enforces Rule 11/12 CSS smoothness, zero backdrop-blur & strict zero unsafe-eval CSP', async () => {
     const css = await readTextAsset('../../index.css');
     expect(css).toContain('@media (prefers-reduced-motion: reduce)');
     expect(css).toContain('content-visibility: auto');
+    expect(css).toContain('overflow-x: clip');
     expect(css).toContain('overscroll-behavior: contain');
+    expect(css).not.toContain('scroll-behavior: smooth');
     expect(css).toContain('cubic-bezier(0.22, 1, 0.36, 1)');
+
+    for (const [file, content] of Object.entries(SOURCE_MODULES)) {
+      expect(content, `Forbidden backdrop-blur in ${file}`).not.toContain('backdrop-blur');
+    }
 
     const html = Object.values(INDEX_HTML_MODULES)[0] ?? '';
     expect(html).toContain('Content-Security-Policy');
     expect(html).not.toContain('unsafe-eval');
+    expect(html).not.toContain('fonts.googleapis.com');
   });
 
   it('ensures zero UI emojis/dingbats and decoding="async" on every img element', () => {

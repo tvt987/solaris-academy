@@ -6,41 +6,55 @@ export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   build: {
+    modulePreload: {
+      resolveDependencies(_filename, deps) {
+        return deps.filter((dep) => !dep.includes('workbench-deep'));
+      },
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {
-          const normalized = id.replace(/\\/g, '/');
+          const n = id.split('\\').join('/');
           if (
-            normalized.includes('/node_modules/react/') ||
-            normalized.includes('/node_modules/react-dom/') ||
-            normalized.includes('/node_modules/scheduler/')
+            n.includes('/node_modules/react/') ||
+            n.includes('/node_modules/react-dom/') ||
+            n.includes('/node_modules/scheduler/')
           ) {
             return 'react';
           }
-          if (normalized.includes('/node_modules/three/')) {
+          if (n.includes('/node_modules/three/')) {
             return 'three';
           }
-          if (normalized.includes('/node_modules/qrcode/')) {
-            return 'qrcode';
-          }
-          if (normalized.includes('/src/engines/systemTopology3dEngine')) {
-            return 'topology-3d-engine';
-          }
-          if (normalized.includes('/src/engines/systemDesignEngine')) {
-            return 'system-design-engine';
-          }
-          if (normalized.includes('/src/engines/algoVisualizerEngine')) {
-            return 'algo-engine';
-          }
-          if (normalized.includes('/src/engines/')) {
-            return 'engines';
+          if (
+            n.includes('/src/graphics/') ||
+            n.includes('/src/engines/systemTopology3dEngine') ||
+            n.includes('/src/engines/astPolicyEngine') ||
+            n.includes('/src/engines/progression') ||
+            n.includes('/src/engines/sm2') ||
+            n.includes('/src/components/SystemTopology3DStage')
+          ) {
+            return 'graphics-aaa';
           }
           if (
-            normalized.includes('/src/data/sandbox') ||
-            normalized.includes('/src/data/courses') ||
-            normalized.includes('/src/data/i18n')
+            n.includes('/node_modules/qrcode/') ||
+            n.includes('/src/components/WorkbenchDeep') ||
+            n.includes('/src/components/CatalogSection') ||
+            n.includes('/src/components/AlgorithmVisualizerLab') ||
+            n.includes('/src/components/SystemDesignCapacityLab') ||
+            n.includes('/src/components/CodeSandboxLab') ||
+            n.includes('/src/components/FlashcardTrainer') ||
+            n.includes('/src/components/CertificateModal') ||
+            n.includes('/src/components/CheckoutModal') ||
+            n.includes('/src/data/') ||
+            n.includes('/src/engines/algoVisualizerEngine') ||
+            n.includes('/src/engines/systemDesignEngine') ||
+            n.includes('/src/engines/grader') ||
+            n.includes('/src/engines/jsInterpreter') ||
+            n.includes('/src/engines/certificate') ||
+            n.includes('/src/engines/pricing') ||
+            n.includes('/src/engines/vietqr')
           ) {
-            return 'curriculum-data';
+            return 'workbench-deep';
           }
           return undefined;
         },

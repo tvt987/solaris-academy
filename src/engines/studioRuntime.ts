@@ -6,6 +6,7 @@
 export const STUDIO_EVENTS = {
   toggleSim: 'solaris:studio-toggle-sim',
   resetCamera: 'solaris:studio-reset-camera',
+  mountWorkbench: 'solaris:studio-mount-workbench',
 } as const;
 
 export interface FpsTelemetrySnapshot {

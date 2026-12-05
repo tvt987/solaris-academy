@@ -365,7 +365,7 @@ export const UI_COPY = {
       sectionTitle: 'Sáu Lộ Trình Kỹ Sư Production',
       sectionDesc:
         'Lưu tiến độ bài học tự động vào IndexedDB, mở thẳng bài Lab thực hành của khóa hoặc ghép combo để nhận chiết khấu tự động.',
-      searchPlaceholder: 'Tìm khóa học, kỹ năng (Dapper, RRF, Fiber, B-Tree)...',
+      searchPlaceholder: 'Tìm khóa học, kỹ năng (Dapper, RRF, B-Tree)...',
       filterAll: 'Tất Cả',
       filterBackend: 'Backend & Hệ Thống',
       filterFrontend: 'Frontend & TS',

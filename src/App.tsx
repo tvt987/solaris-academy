@@ -1,21 +1,9 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  CodeGradeReport,
-  CodingChallenge,
-  Course,
-  Currency,
-  LearnerState,
-  Locale,
-  QuizGradeReport,
-  Sm2Rating,
-  ThemeMode,
-  WorkspaceTab,
-} from './types/lms';
-import { COURSES } from './data/courses';
-import { CODING_CHALLENGES, FLASHCARDS, QUIZ_QUESTIONS } from './data/sandbox';
-import { tCopy } from './data/i18n';
+import { Header } from './components/Header';
+import { HeroSection } from './components/HeroSection';
+import { CheckCircleIcon, RotateIcon, SolarisMark } from './components/Icons';
+import { StudioShortcutLegend } from './components/StudioShortcutLegend';
 import {
-  calculateCourseCompletion,
   calculateLevelProgress,
   toIsoDateOnly,
   updateDailyStreak,
@@ -27,25 +15,44 @@ import {
   loadLearnerStateFromIndexedDb,
   persistLearnerState,
 } from './engines/storage';
-import { Header } from './components/Header';
-import { HeroSection } from './components/HeroSection';
-import { CatalogSection } from './components/CatalogSection';
-import { StudioShortcutLegend } from './components/StudioShortcutLegend';
-import { CheckCircleIcon, RotateIcon, SolarisMark } from './components/Icons';
-import {
-  STUDIO_EVENTS,
-  shouldIgnoreKeyboardEvent,
-} from './engines/studioRuntime';
+import { STUDIO_EVENTS, shouldIgnoreKeyboardEvent } from './engines/studioRuntime';
+import type {
+  CodeGradeReport,
+  CodingChallenge,
+  Currency,
+  LearnerState,
+  Locale,
+  QuizGradeReport,
+  Sm2Rating,
+  ThemeMode,
+  WorkspaceTab,
+} from './types/lms';
 
-// Route-level React.lazy code-splitting keeps initial entry JS ultra-lean
-const AlgorithmVisualizerLab = lazy(() => import('./components/AlgorithmVisualizerLab'));
-const SystemDesignCapacityLab = lazy(() => import('./components/SystemDesignCapacityLab'));
-const CodeSandboxLab = lazy(() => import('./components/CodeSandboxLab'));
-const FlashcardTrainer = lazy(() => import('./components/FlashcardTrainer'));
-const CertificateModal = lazy(() => import('./components/CertificateModal'));
-const CheckoutModal = lazy(() => import('./components/CheckoutModal'));
+// Single consolidated below-the-fold & secondary-tab chunk (Rule 5 TCP-Burst Cure)
+const WorkbenchDeep = lazy(() => import('./components/WorkbenchDeep'));
 
 const UI_PREFS_KEY = 'solaris_academy_ui_v2';
+const TOTAL_SOLARIS_LESSONS = 54;
+const FLASHCARD_IDS = [
+  'fc-dotnet-1',
+  'fc-dotnet-2',
+  'fc-dotnet-3',
+  'fc-react-1',
+  'fc-react-2',
+  'fc-react-3',
+  'fc-rag-1',
+  'fc-rag-2',
+  'fc-rag-3',
+  'fc-sd-1',
+  'fc-sd-2',
+  'fc-sd-3',
+  'fc-ts-1',
+  'fc-ts-2',
+  'fc-ts-3',
+  'fc-sql-1',
+  'fc-sql-2',
+  'fc-sql-3',
+];
 
 interface UiPrefs {
   locale: Locale;
@@ -54,7 +61,6 @@ interface UiPrefs {
 }
 
 function loadUiPrefs(): UiPrefs {
-  // Default boot theme: Crisp Oxford Academic Paper ('light')
   const defaults: UiPrefs = { locale: 'en', currency: 'VND', theme: 'light' };
   if (typeof window === 'undefined') return defaults;
   try {
@@ -87,19 +93,6 @@ function bumpActivity(state: LearnerState, deltaXp: number): LearnerState {
   };
 }
 
-function WorkspaceFallback({ locale }: { locale: Locale }) {
-  return (
-    <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6">
-      <div className="sol-card flex flex-col items-center justify-center rounded-2xl p-10 text-center">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-blue-700 border-t-transparent" />
-        <p className="mt-3 font-code text-xs font-semibold text-[var(--sol-text-muted)]">
-          {locale === 'vi' ? 'Đang nạp module học tập...' : 'Loading Solaris workspace module...'}
-        </p>
-      </div>
-    </div>
-  );
-}
-
 export function App() {
   const initialPrefs = useMemo(() => loadUiPrefs(), []);
   const [locale, setLocale] = useState<Locale>(initialPrefs.locale);
@@ -107,16 +100,11 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(initialPrefs.theme);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('catalog');
   const [learner, setLearner] = useState<LearnerState>(() => loadInitialLearnerState());
-
-  const [expandedCourseId, setExpandedCourseId] = useState<string | null>(COURSES[0]?.id ?? null);
-  const [activeChallengeId, setActiveChallengeId] = useState<string>(
-    CODING_CHALLENGES[0]?.id ?? 'lab-dotnet-idempotency',
-  );
-  const [flashcardCourseFilter, setFlashcardCourseFilter] = useState<string>('all');
-  const [certCourseId, setCertCourseId] = useState<string>(COURSES[0]?.id ?? 'dotnet-10');
   const [initialVerifyQuery, setInitialVerifyQuery] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
   const [shortcutLegendOpen, setShortcutLegendOpen] = useState<boolean>(false);
+  const [deepMounted, setDeepMounted] = useState<boolean>(false);
+
   const activeTabRef = useRef<WorkspaceTab>(activeTab);
   const toastTimerRef = useRef<number | null>(null);
   const hasHydratedIdbRef = useRef(false);
@@ -124,6 +112,23 @@ export function App() {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  // Strictly defer workbench-deep chunk past T=0: mount on scroll, simulator, or explicit tab click
+  useEffect(() => {
+    if (deepMounted) return;
+    const onScroll = () => {
+      if (window.scrollY > 24) {
+        setDeepMounted(true);
+      }
+    };
+    const onMountEvent = () => setDeepMounted(true);
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
+    };
+  }, [deepMounted]);
 
   const notify = (message: string) => {
     setToast(message);
@@ -139,6 +144,7 @@ export function App() {
     if (verifyParam) {
       setInitialVerifyQuery(verifyParam);
       setActiveTab('certificate');
+      setDeepMounted(true);
     }
   }, []);
 
@@ -171,7 +177,18 @@ export function App() {
     }
   }, [locale, currency, theme]);
 
-  // Wave 9 VIP Pro Studio Global Keyboard Shortcuts (preserves SM-2 FlashcardTrainer Space flip!)
+  const scrollToWorkbenchExplicit = () => {
+    setDeepMounted(true);
+    document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const handleSelectWorkspaceTab = (tab: WorkspaceTab) => {
+    setDeepMounted(true);
+    setActiveTab(tab);
+    document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  // Global Studio Keyboard Shortcuts (Rule 12 safe: explicit keydown only)
   useEffect(() => {
     const tabHotkeys: Record<string, WorkspaceTab> = {
       '1': 'catalog',
@@ -186,13 +203,7 @@ export function App() {
         return;
       }
       const target = e.target as HTMLElement | null;
-      if (
-        shouldIgnoreKeyboardEvent(
-          target,
-          e.key,
-          e.ctrlKey || e.metaKey || e.altKey
-        )
-      ) {
+      if (shouldIgnoreKeyboardEvent(target, e.key, e.ctrlKey || e.metaKey || e.altKey)) {
         return;
       }
       if (e.key === '?') {
@@ -203,8 +214,9 @@ export function App() {
       const mappedTab = tabHotkeys[e.key];
       if (mappedTab) {
         e.preventDefault();
+        setDeepMounted(true);
         setActiveTab(mappedTab);
-        window.scrollTo({ top: 0, behavior: 'smooth' });
+        document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'smooth' });
         return;
       }
       if (e.code === 'Space' || e.key === ' ') {
@@ -228,37 +240,10 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const copy = tCopy(locale);
-
   const levelProgress = useMemo(() => calculateLevelProgress(learner.xp), [learner.xp]);
-
-  const totalLessons = useMemo(
-    () => COURSES.reduce((acc, c) => acc + c.modules.reduce((mAcc, m) => mAcc + m.lessons.length, 0), 0),
-    [],
-  );
-
   const deckStats = useMemo(
-    () =>
-      computeDeckRetentionStats(
-        FLASHCARDS.map((f) => f.id),
-        learner.sm2States,
-      ),
+    () => computeDeckRetentionStats(FLASHCARD_IDS, learner.sm2States),
     [learner.sm2States],
-  );
-
-  const activeHeroCourse = useMemo(() => {
-    const enrolledFirst = COURSES.find((c) => learner.enrolledCourseIds.includes(c.id));
-    return enrolledFirst ?? COURSES[0]!;
-  }, [learner.enrolledCourseIds]);
-
-  const activeHeroCourseStats = useMemo(
-    () =>
-      calculateCourseCompletion(
-        activeHeroCourse,
-        learner.completedLessons,
-        learner.solvedChallenges,
-      ),
-    [activeHeroCourse, learner.completedLessons, learner.solvedChallenges],
   );
 
   const handleToggleLesson = (lessonId: string) => {
@@ -279,24 +264,6 @@ export function App() {
         25,
       );
     });
-  };
-
-  const handleLaunchLab = (course: Course) => {
-    setActiveChallengeId(course.featuredLabId);
-    setActiveTab('sandbox');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const handlePracticeCards = (courseId: string) => {
-    setFlashcardCourseFilter(courseId);
-    setActiveTab('flashcards');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const handleOpenCertificate = (courseId: string) => {
-    setCertCourseId(courseId);
-    setActiveTab('certificate');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleToggleCart = (courseId: string) => {
@@ -328,8 +295,8 @@ export function App() {
     notify(
       alreadySolved
         ? locale === 'vi'
-          ? `Vượt qua 100% test case (+15 XP ôn luyện)`
-          : `All assertions passed (+15 practice XP)`
+          ? 'Vượt qua 100% test case (+15 XP ôn luyện)'
+          : 'All assertions passed (+15 practice XP)'
         : locale === 'vi'
           ? `Hoàn thành Lab ${challenge.title.vi} (+${report.xpAwarded} XP)`
           : `Mastered ${challenge.title.en} (+${report.xpAwarded} XP)`,
@@ -404,10 +371,11 @@ export function App() {
 
   const handleResetAllProgress = () => {
     hasHydratedIdbRef.current = true;
-    const fresh = createDefaultLearnerState();
-    setLearner(fresh);
+    setLearner(createDefaultLearnerState());
     notify(locale === 'vi' ? 'Đã khôi phục hồ sơ học tập mặc định' : 'Local progress reset to default profile');
   };
+
+  const isVi = locale === 'vi';
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--sol-bg)] text-[var(--sol-text)]">
@@ -419,10 +387,7 @@ export function App() {
         cartCount={learner.cartCourseIds.length}
         dueCardsCount={deckStats.dueCards}
         levelProgress={levelProgress}
-        onSelectTab={(tab) => {
-          setActiveTab(tab);
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
+        onSelectTab={handleSelectWorkspaceTab}
         onToggleLocale={() => setLocale((l) => (l === 'en' ? 'vi' : 'en'))}
         onToggleCurrency={() => setCurrency((c) => (c === 'VND' ? 'USD' : 'VND'))}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
@@ -430,105 +395,109 @@ export function App() {
       />
 
       <main className="flex-1">
-        {activeTab === 'catalog' && (
-          <>
-            <HeroSection
-              locale={locale}
-              learner={learner}
-              levelProgress={levelProgress}
-              activeCourse={activeHeroCourse}
-              activeCourseStats={activeHeroCourseStats}
-              dueCardsCount={deckStats.dueCards}
-              totalLessons={totalLessons}
-              onNavigateTab={(tab) => {
-                setActiveTab(tab);
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              onScrollToCatalog={() => {
-                document.getElementById('catalog-section')?.scrollIntoView({ behavior: 'smooth' });
-              }}
-            />
+        {/* Persistent 3D Distributed Architecture Atrium (Never unmounts across tabs!) */}
+        <HeroSection
+          locale={locale}
+          learner={learner}
+          levelProgress={levelProgress}
+          dueCardsCount={deckStats.dueCards}
+          totalLessons={TOTAL_SOLARIS_LESSONS}
+          onNavigateTab={handleSelectWorkspaceTab}
+          onScrollToWorkbench={scrollToWorkbenchExplicit}
+        />
 
-            <CatalogSection
-              courses={COURSES}
+        {/* Single Consolidated Deferred Deep Engineering Workbench */}
+        {deepMounted ? (
+          <Suspense
+            fallback={
+              <div id="workbench-deep-section" className="mx-auto min-h-[680px] max-w-7xl px-4 py-14 sm:px-6">
+                <div className="sol-card flex flex-col items-center justify-center rounded-2xl p-10 text-center">
+                  <p className="font-code text-xs font-semibold text-[var(--sol-text-muted)]">
+                    {isVi
+                      ? 'Đang nạp Phòng Lab Học Thuật Oxford...'
+                      : 'Loading Oxford Deep Engineering Workbench...'}
+                  </p>
+                </div>
+              </div>
+            }
+          >
+            <WorkbenchDeep
+              activeTab={activeTab}
               locale={locale}
               currency={currency}
               learner={learner}
-              expandedCourseId={expandedCourseId}
-              onSelectExpandedCourse={setExpandedCourseId}
+              initialVerifyQuery={initialVerifyQuery}
+              onSelectTab={(tab) => setActiveTab(tab)}
               onToggleLesson={handleToggleLesson}
-              onLaunchLab={handleLaunchLab}
-              onPracticeCards={handlePracticeCards}
-              onOpenCertificate={handleOpenCertificate}
               onToggleCart={handleToggleCart}
-              onNotify={notify}
-            />
-          </>
-        )}
-
-        <Suspense fallback={<WorkspaceFallback locale={locale} />}>
-          {activeTab === 'algorithms' && <AlgorithmVisualizerLab locale={locale} />}
-
-          {activeTab === 'system-design' && (
-            <SystemDesignCapacityLab locale={locale} onNotify={notify} />
-          )}
-
-          {activeTab === 'sandbox' && (
-            <CodeSandboxLab
-              courses={COURSES}
-              challenges={CODING_CHALLENGES}
-              questions={QUIZ_QUESTIONS}
-              locale={locale}
-              activeChallengeId={activeChallengeId}
-              solvedChallenges={learner.solvedChallenges}
-              onSelectChallenge={setActiveChallengeId}
+              onSetCart={handleSetCart}
               onChallengePassed={handleChallengePassed}
               onQuizCompleted={handleQuizCompleted}
-              onJumpToCertificate={handleOpenCertificate}
-            />
-          )}
-
-          {activeTab === 'flashcards' && (
-            <FlashcardTrainer
-              courses={COURSES}
-              cards={FLASHCARDS}
-              locale={locale}
-              sm2States={learner.sm2States}
-              initialCourseFilter={flashcardCourseFilter}
-              onRateCard={handleRateFlashcard}
+              onRateFlashcard={handleRateFlashcard}
               onResetDeck={handleResetDeck}
-            />
-          )}
-
-          {activeTab === 'certificate' && (
-            <CertificateModal
-              courses={COURSES}
-              locale={locale}
-              learner={learner}
-              selectedCourseId={certCourseId}
-              initialVerifyQuery={initialVerifyQuery}
-              onSelectCourseId={setCertCourseId}
+              onCompleteEnrollment={handleCompleteEnrollment}
               onUpdateStudentName={(name) => {
                 hasHydratedIdbRef.current = true;
                 setLearner((prev) => ({ ...prev, studentName: name }));
               }}
               onNotify={notify}
             />
-          )}
-
-          {activeTab === 'checkout' && (
-            <CheckoutModal
-              courses={COURSES}
-              locale={locale}
-              currency={currency}
-              learner={learner}
-              onSetCart={handleSetCart}
-              onToggleCart={handleToggleCart}
-              onCompleteEnrollment={handleCompleteEnrollment}
-              onNotify={notify}
-            />
-          )}
-        </Suspense>
+          </Suspense>
+        ) : (
+          <div id="workbench-deep-section" className="min-h-[960px] border-t border-[var(--sol-border)]">
+            <div className="no-print border-b border-[var(--sol-border)] bg-[var(--sol-elevated)]">
+              <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2.5 sm:px-6">
+                <span className="font-code text-[11px] font-bold tracking-wider text-[#4a2c20] dark:text-[#d4af62]">
+                  {isVi
+                    ? 'PHÒNG LAB KỸ SƯ CHUYÊN SÂU · HỌC VIỆN SOLARIS'
+                    : 'DEEP ENGINEERING WORKBENCH · OXFORD CURRICULUM'}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      ['catalog', isVi ? '6 Lộ Trình Kỹ Sư' : '6 Engineering Tracks'],
+                      ['algorithms', isVi ? 'Mô Phỏng Thuật Toán' : 'Algorithm Visualizer'],
+                      ['system-design', isVi ? 'Định Cỡ FAANG' : 'System Design Sizing'],
+                      ['sandbox', isVi ? 'Chấm Code AST' : 'Zero-Eval AST Grader'],
+                      ['flashcards', isVi ? 'Thẻ Nhớ SM-2' : 'SM-2 Retention Deck'],
+                      ['certificate', isVi ? 'Chứng Chỉ A4 HMAC' : 'A4 HMAC Certificate'],
+                      ['checkout', isVi ? 'Học Phí & VietQR' : 'Tuition & VietQR'],
+                    ] as ReadonlyArray<[WorkspaceTab, string]>
+                  ).map(([tabId, label]) => (
+                    <button
+                      key={tabId}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(tabId);
+                        setDeepMounted(true);
+                      }}
+                      className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
+                        activeTab === tabId
+                          ? 'border-[#4a2c20] bg-[#4a2c20] text-[#f5efe4]'
+                          : 'border-[var(--sol-border-strong)] bg-[var(--sol-surface)] text-[var(--sol-text-secondary)] hover:border-[#b48a3e]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <section className="mx-auto max-w-7xl px-4 py-10 sm:px-6">
+              <span className="font-code text-xs font-bold tracking-widest text-blue-700 dark:text-blue-400">
+                {isVi ? 'DANH MỤC ĐÀO TẠO' : 'CURRICULUM CATALOG'}
+              </span>
+              <h2 className="font-editorial mt-1 text-2xl font-semibold tracking-tight text-[var(--sol-text)] sm:text-4xl">
+                {isVi ? 'Sáu Lộ Trình Kỹ Sư Production' : 'Six Flagship Production Tracks'}
+              </h2>
+              <p className="mt-1.5 max-w-2xl text-sm text-[var(--sol-text-secondary)]">
+                {isVi
+                  ? 'Cuộn xuống hoặc chọn thẻ chuyên đề phía trên để mở toàn bộ 6 lộ trình thực chiến và thẻ nhớ SM-2.'
+                  : 'Scroll down or select any workbench tab above to open all 6 production tracks and the SM-2 retention deck.'}
+              </p>
+            </section>
+          </div>
+        )}
       </main>
 
       {/* Footer */}
@@ -536,15 +505,19 @@ export function App() {
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-3 px-4 py-5 text-xs text-[var(--sol-text-muted)] sm:flex-row sm:px-6">
           <div className="flex items-center gap-2.5 text-center sm:text-left">
             <SolarisMark className="h-6 w-6 shrink-0" />
-            <span>{copy.footer.tagline}</span>
+            <span>
+              {isVi
+                ? 'Solaris Academy · Phát triển bởi Trương Văn Tình (TVT Studio). Nền tảng EdTech Kiểm Định Trực Tiếp.'
+                : 'Solaris Academy · Built by Truong Van Tinh (TVT Studio). Deterministic EdTech Engineering.'}
+            </span>
           </div>
           <button
             type="button"
             onClick={handleResetAllProgress}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--sol-border-strong)] px-3 py-1.5 font-code text-[11px] font-semibold text-[var(--sol-text-secondary)] transition-colors hover:border-rose-500/50 hover:text-rose-600"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--sol-border-strong)] px-3 py-1.5 font-code text-[11px] font-semibold text-[var(--sol-text-secondary)] transition-colors hover:border-rose-600/60 hover:text-rose-700"
           >
             <RotateIcon className="h-3.5 w-3.5" />
-            <span>{copy.footer.resetProgress}</span>
+            <span>{isVi ? 'Đặt Lại Dữ Liệu Học Tập' : 'Reset Local Progress'}</span>
           </button>
         </div>
       </footer>
@@ -555,12 +528,12 @@ export function App() {
         onClose={() => setShortcutLegendOpen(false)}
       />
 
-      {/* Toast Notification */}
+      {/* Toast Notification (Rule 11 solid architectural fill) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="no-print fixed bottom-5 right-4 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-emerald-600/40 bg-slate-900/95 px-4 py-3 text-xs font-semibold text-emerald-300 shadow-2xl backdrop-blur-md"
+          className="no-print fixed bottom-5 right-4 z-50 flex max-w-sm items-center gap-2 rounded-xl border border-emerald-600/50 bg-[#151e36] px-4 py-3 text-xs font-semibold text-emerald-300 shadow-2xl"
         >
           <CheckCircleIcon className="h-4 w-4 shrink-0 text-emerald-400" />
           <span>{toast}</span>

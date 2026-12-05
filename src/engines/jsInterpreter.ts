@@ -30,6 +30,7 @@ const MULTI_CHAR_OPS = [
   '??',
   '=>',
   '?.',
+  '**',
   '+=',
   '-=',
   '*=',
@@ -44,6 +45,11 @@ const SINGLE_CHAR_OPS = new Set(['+', '-', '*', '/', '%', '=', '<', '>', '!', '?
 const PUNCT_CHARS = new Set(['(', ')', '{', '}', '[', ']', ',', ';', ':', '.']);
 
 const BLOCKED_PROPS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export const DEFAULT_MAX_STEPS = 10_000;
+export const MAX_RECURSION_DEPTH = 64;
+export const MAX_COLLECTION_SIZE = 10_000;
+export const MAX_EXPONENT = 1_000;
 
 export function tokenizeJs(source: string): Token[] {
   const tokens: Token[] = [];
@@ -590,11 +596,21 @@ class Parser {
   }
 
   private parseMultiplicativeExpr(): Expr {
-    let left = this.parseUnaryExpr();
+    let left = this.parsePowerExpr();
     while (this.match('op', '*') || this.match('op', '/') || this.match('op', '%')) {
       const op = this.consume().value;
-      const right = this.parseUnaryExpr();
+      const right = this.parsePowerExpr();
       left = { kind: 'BinaryExpr', op, left, right };
+    }
+    return left;
+  }
+
+  private parsePowerExpr(): Expr {
+    const left = this.parseUnaryExpr();
+    if (this.match('op', '**')) {
+      this.consume();
+      const right = this.parsePowerExpr();
+      return { kind: 'BinaryExpr', op: '**', left, right };
     }
     return left;
   }
@@ -869,12 +885,13 @@ const NONE_SIGNAL: Signal = { type: 'none' };
 interface ExecContext {
   steps: number;
   maxSteps: number;
+  callDepth: number;
 }
 
 function tick(ctx: ExecContext): void {
   ctx.steps += 1;
   if (ctx.steps > ctx.maxSteps) {
-    throw new Error('Execution step limit exceeded (possible infinite loop)');
+    throw new Error(`Execution step limit (${ctx.maxSteps}) exceeded (possible infinite loop)`);
   }
 }
 
@@ -937,9 +954,13 @@ function makeCallable(
   body: Stmt[] | Expr,
   closureScope: Scope,
   ctx: ExecContext,
+  fnLabel = '<anonymous>',
 ): (...args: unknown[]) => unknown {
   return (...args: unknown[]): unknown => {
     tick(ctx);
+    if (ctx.callDepth >= MAX_RECURSION_DEPTH) {
+      throw new Error(`Recursion depth limit (${MAX_RECURSION_DEPTH}) exceeded in '${fnLabel}'`);
+    }
     const fnScope = new Scope(closureScope);
     params.forEach((param, idx) => {
       const provided = idx < args.length ? args[idx] : undefined;
@@ -950,12 +971,17 @@ function makeCallable(
       bindPattern(fnScope, param.pattern, val, false);
     });
 
-    if (Array.isArray(body)) {
-      const sig = evalStmts(body, fnScope, ctx);
-      if (sig.type === 'return') return sig.value;
-      return undefined;
+    ctx.callDepth += 1;
+    try {
+      if (Array.isArray(body)) {
+        const sig = evalStmts(body, fnScope, ctx);
+        if (sig.type === 'return') return sig.value;
+        return undefined;
+      }
+      return evalExpr(body, fnScope, ctx);
+    } finally {
+      ctx.callDepth -= 1;
     }
-    return evalExpr(body, fnScope, ctx);
   };
 }
 
@@ -963,7 +989,7 @@ function evalStmts(stmts: Stmt[], scope: Scope, ctx: ExecContext): Signal {
   // Hoist function declarations inside current block
   for (const stmt of stmts) {
     if (stmt.kind === 'FuncDecl') {
-      const fn = makeCallable(stmt.params, stmt.body, scope, ctx);
+      const fn = makeCallable(stmt.params, stmt.body, scope, ctx, stmt.name);
       scope.define(stmt.name, fn, false);
     }
   }
@@ -1145,8 +1171,13 @@ function evalExpr(expr: Expr, scope: Scope, ctx: ExecContext): unknown {
     case 'Ident':
       return scope.get(expr.name);
 
-    case 'ArrayExpr':
-      return evalArgs(expr.elements, scope, ctx);
+    case 'ArrayExpr': {
+      const arr = evalArgs(expr.elements, scope, ctx);
+      if (arr.length > MAX_COLLECTION_SIZE) {
+        throw new Error(`Collection size ${arr.length} exceeds sandbox limit (${MAX_COLLECTION_SIZE})`);
+      }
+      return arr;
+    }
 
     case 'ObjectExpr': {
       const obj: Record<string, unknown> = {};
@@ -1228,12 +1259,25 @@ function evalExpr(expr: Expr, scope: Scope, ctx: ExecContext): unknown {
       const r = evalExpr(expr.right, scope, ctx);
       switch (expr.op) {
         case '+':
-          if (typeof l === 'string' || typeof r === 'string') return String(l) + String(r);
+          if (typeof l === 'string' || typeof r === 'string') {
+            const joined = String(l) + String(r);
+            if (joined.length > MAX_COLLECTION_SIZE) {
+              throw new Error(`String size ${joined.length} exceeds sandbox limit (${MAX_COLLECTION_SIZE})`);
+            }
+            return joined;
+          }
           return Number(l) + Number(r);
         case '-':
           return Number(l) - Number(r);
         case '*':
           return Number(l) * Number(r);
+        case '**': {
+          const expNum = Number(r);
+          if (!Number.isFinite(expNum) || Math.abs(expNum) > MAX_EXPONENT) {
+            throw new Error(`Exponent exceeds sandbox safety bound (${MAX_EXPONENT})`);
+          }
+          return Math.pow(Number(l), expNum);
+        }
         case '/':
           return Number(l) / Number(r);
         case '%':
@@ -1326,6 +1370,12 @@ function evalExpr(expr: Expr, scope: Scope, ctx: ExecContext): unknown {
         return new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined);
       }
       if (ctor === Array) {
+        if (args.length === 1 && typeof args[0] === 'number' && args[0] > MAX_COLLECTION_SIZE) {
+          throw new Error(`Array allocation (${args[0]}) exceeds sandbox limit (${MAX_COLLECTION_SIZE})`);
+        }
+        if (args.length > MAX_COLLECTION_SIZE) {
+          throw new Error(`Array allocation (${args.length}) exceeds sandbox limit (${MAX_COLLECTION_SIZE})`);
+        }
         return new Array(...args);
       }
       throw new TypeError('Constructor is not permitted in sandbox (allowed: Set, Map, Array)');
@@ -1340,7 +1390,7 @@ function evalExpr(expr: Expr, scope: Scope, ctx: ExecContext): unknown {
 export function compileSafeSandboxFunction(
   sourceCode: string,
   expectedFnName: string,
-  maxSteps: number = 80_000,
+  maxSteps: number = DEFAULT_MAX_STEPS,
 ): (...args: unknown[]) => unknown {
   const tokens = tokenizeJs(sourceCode);
   const parser = new Parser(tokens);
@@ -1348,7 +1398,7 @@ export function compileSafeSandboxFunction(
 
   const globalScope = createSafeGlobalScope();
   const topScope = new Scope(globalScope);
-  const bootCtx: ExecContext = { steps: 0, maxSteps };
+  const bootCtx: ExecContext = { steps: 0, maxSteps, callDepth: 0 };
   evalStmts(ast, topScope, bootCtx);
 
   if (!topScope.has(expectedFnName)) {
@@ -1360,8 +1410,9 @@ export function compileSafeSandboxFunction(
   }
 
   return (...args: unknown[]): unknown => {
-    // Reset step counter per test case invocation so each test case gets a clean budget
+    // Reset step and recursion depth counters per test case invocation
     bootCtx.steps = 0;
+    bootCtx.callDepth = 0;
     return (target as (...fnArgs: unknown[]) => unknown)(...args);
   };
 }

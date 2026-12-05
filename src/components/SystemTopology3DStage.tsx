@@ -1,800 +1,701 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import * as THREE from 'three';
 import {
-  CAMERA_PRESETS,
-  computeAutoScaleConfig,
-  computeTopologyTelemetry,
+  ATRIUM_AST_PROBES,
+  inspectAstSecurityProbe,
+  type AstPolicyProbeResult,
+  type AtriumAstProbePreset,
+} from '../engines/astPolicyEngine';
+import type { LevelProgress } from '../engines/progression';
+import { STUDIO_EVENTS } from '../engines/studioRuntime';
+import {
   DEFAULT_TOPOLOGY_3D_CONFIG,
-  formatCompactRps,
   RPS_MAX,
   RPS_MIN,
+   TRAFFIC_PRESETS,
+  computeAutoScaleConfig,
+  computeTopologyTelemetry,
+  formatCompactRps,
   scaleTierBlades,
-  TIER_ORDER,
-  TIER_SPECS,
-  TRAFFIC_PRESETS,
-  type CameraPresetId,
   type ChaosMode,
   type NormalizedTopology3DConfig,
   type TopologyTierId,
 } from '../engines/systemTopology3dEngine';
+import type { AtriumLightingMode } from '../graphics/oxfordAtriumPbrAndShaders';
 import {
-  STUDIO_EVENTS,
-  clampFrameDelta,
-  createFpsTelemetryTracker,
-  createRafLifecycleController,
-  resolveMotionScale,
-  smoothExpAlpha,
-} from '../engines/studioRuntime';
-import type { Locale } from '../types/lms';
-import { BoltIcon, NetworkScaleIcon, ShieldCheckIcon } from './Icons';
+  mountOxfordAtriumStage,
+  type AtriumHoverReadout,
+  type AtriumViewMode,
+  type OxfordAtriumStageController,
+} from '../graphics/oxfordAtriumStageRuntime';
+import type { LearnerState, Locale, WorkspaceTab } from '../types/lms';
+import {
+  AwardIcon,
+  BoltIcon,
+  LayersIcon,
+  NetworkScaleIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  TerminalIcon,
+} from './Icons';
 
-interface SystemTopology3DStageProps {
+export interface SystemTopology3DStageProps {
   locale: Locale;
+  learner: LearnerState;
+  levelProgress: LevelProgress;
+  dueCardsCount: number;
+  totalLessons: number;
+  onNavigateTab: (tab: WorkspaceTab) => void;
+  onScrollToWorkbench: () => void;
 }
 
-const MAX_RENDER_BLADES = 8;
-const MAX_PACKET_INSTANCES = 180;
-const MAX_SPARK_INSTANCES = 96;
+const FOUR_STATION_DISPLAY: ReadonlyArray<{
+  tierId: TopologyTierId;
+  shortEn: string;
+  shortVi: string;
+  mobileLabel: string;
+}> = [
+  { tierId: 'edge_cdn', shortEn: 'T1 CDN Prisms', shortVi: 'T1 Lăng Kính CDN', mobileLabel: 'T1 CDN' },
+  { tierId: 'api_gateway', shortEn: 'T2 GW Gates', shortVi: 'T2 Cổng API GW', mobileLabel: 'T2 GW' },
+  { tierId: 'redis_cache', shortEn: 'T3 Redis Ring', shortVi: 'T3 Vòng Redis', mobileLabel: 'T3 Redis' },
+  { tierId: 'sharded_db', shortEn: 'T4 PG Vaults', shortVi: 'T4 Kho PG Shard', mobileLabel: 'T4 PG' },
+];
 
-function sampleWaypoints(pts: readonly { x: number; y: number; z: number }[], t: number): { x: number; y: number; z: number } {
-  const first = pts[0];
-  if (!first) return { x: 0, y: 1, z: 0 };
-  if (pts.length === 1) return first;
-  const clamped = Math.max(0, Math.min(1, t));
-  const scaled = clamped * (pts.length - 1);
-  const idx = Math.min(pts.length - 2, Math.floor(scaled));
-  const frac = scaled - idx;
-  const a = pts[idx] ?? first;
-  const b = pts[idx + 1] ?? a;
-  return {
-    x: a.x + (b.x - a.x) * frac,
-    y: a.y + (b.y - a.y) * frac,
-    z: a.z + (b.z - a.z) * frac,
-  };
+function formatViViolationSummary(raw: string | undefined): string {
+  if (!raw) return 'Đã xác thực cây cú pháp AST an toàn';
+  if (raw.includes('Import statement blocked')) {
+    return raw.replace('Import statement blocked:', 'Đã chặn lệnh import trái phép:');
+  }
+  if (raw.includes('Dunder attribute access blocked')) {
+    return raw.replace('Dunder attribute access blocked:', 'Đã chặn truy cập thuộc tính dunder:');
+  }
+  if (raw.includes('Dangerous builtin call blocked')) {
+    return raw.replace('Dangerous builtin call blocked:', 'Đã chặn hàm hệ thống nguy hiểm:');
+  }
+  if (raw.includes('Blocked sandbox token')) {
+    return raw.replace('Blocked sandbox token:', 'Đã chặn từ khóa vượt quyền sandbox:');
+  }
+  return `Đã chặn vi phạm chính sách AST: ${raw}`;
 }
 
-export default function SystemTopology3DStage({ locale }: SystemTopology3DStageProps) {
+function scaleTierPlusTwo(
+  cfg: NormalizedTopology3DConfig,
+  tierId: TopologyTierId,
+): NormalizedTopology3DConfig {
+  const step1 = scaleTierBlades(cfg, tierId, 1);
+  return scaleTierBlades(step1, tierId, 1);
+}
+
+export default function SystemTopology3DStage({
+  locale,
+  learner,
+  levelProgress,
+  dueCardsCount,
+  totalLessons,
+  onNavigateTab,
+  onScrollToWorkbench,
+}: SystemTopology3DStageProps) {
   const [config, setConfig] = useState<NormalizedTopology3DConfig>(DEFAULT_TOPOLOGY_3D_CONFIG);
-  const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('isometric');
+  const [lightingMode, setLightingMode] = useState<AtriumLightingMode>('indigo_scholar');
+  const [viewMode, setViewMode] = useState<AtriumViewMode>('atrium_overview');
   const [selectedTier, setSelectedTier] = useState<TopologyTierId>('sharded_db');
   const [simPaused, setSimPaused] = useState<boolean>(false);
+  const [hoverInfo, setHoverInfo] = useState<AtriumHoverReadout | null>(null);
 
-  const stageRootRef = useRef<HTMLDivElement | null>(null);
+  const initialProbe = ATRIUM_AST_PROBES[0]!;
+  const [activeProbe, setActiveProbe] = useState<AtriumAstProbePreset>(initialProbe);
+  const [probeResult, setProbeResult] = useState<AstPolicyProbeResult>(() =>
+    inspectAstSecurityProbe(initialProbe.snippet, initialProbe.runtime),
+  );
+  const [blockedCount, setBlockedCount] = useState<number>(10);
+  const [shieldAlertActive, setShieldAlertActive] = useState<boolean>(false);
+
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const simPausedRef = useRef<boolean>(false);
-  const reducedMotionRef = useRef<boolean>(false);
-  const fpsTextRef = useRef<HTMLSpanElement | null>(null);
-  const fpsDotRef = useRef<HTMLSpanElement | null>(null);
-  const resetOrbitRef = useRef<(() => void) | null>(null);
+  const fpsSpanRef = useRef<HTMLSpanElement | null>(null);
+  const controllerRef = useRef<OxfordAtriumStageController | null>(null);
+
   const telemetry = useMemo(() => computeTopologyTelemetry(config), [config]);
 
-  const stateRef = useRef({ telemetry, cameraPreset, selectedTier });
-  useEffect(() => {
-    stateRef.current = { telemetry, cameraPreset, selectedTier };
-  }, [telemetry, cameraPreset, selectedTier]);
-
-  useEffect(() => {
-    simPausedRef.current = simPaused;
-    if (fpsTextRef.current && simPaused) {
-      fpsTextRef.current.textContent = locale === 'vi' ? 'TẠM DỪNG' : 'PAUSED';
-    }
-    if (fpsDotRef.current) {
-      fpsDotRef.current.style.backgroundColor = simPaused ? '#f59e0b' : '#10b981';
-    }
-  }, [simPaused, locale]);
-
+  // Mount persistent single WebGL2 canvas once and never unmount across modes
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    const width = Math.max(320, container.clientWidth || 720);
-    const height = Math.max(320, container.clientHeight || 390);
-
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#f3f7fc');
-    scene.fog = new THREE.Fog('#f3f7fc', 18, 42);
-
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 90);
-    camera.position.set(0.4, 10.6, 14.8);
-
-    let renderer: THREE.WebGLRenderer;
-    try {
-      renderer = new THREE.WebGLRenderer({
-        antialias: true,
-        powerPreference: 'high-performance',
-        preserveDrawingBuffer: true,
-      });
-    } catch {
-      return;
-    }
-
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setSize(width, height);
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
-    container.replaceChildren();
-    container.appendChild(renderer.domElement);
-
-    // Oxford Daylight Blueprint Studio Lighting
-    scene.add(new THREE.HemisphereLight('#ffffff', '#cbd5e1', 1.4));
-    const keyLight = new THREE.DirectionalLight('#fffbf0', 1.45);
-    keyLight.position.set(8, 14, 10);
-    scene.add(keyLight);
-    const rimLight = new THREE.DirectionalLight('#93c5fd', 0.85);
-    rimLight.position.set(-10, 6, -8);
-    scene.add(rimLight);
-
-    // Architectural Blueprint Grid Floor
-    const grid = new THREE.GridHelper(26, 36, '#93c5fd', '#dbeafe');
-    grid.position.y = -0.02;
-    scene.add(grid);
-
-    // Build 5 Interactive Server-Rack Tier Bays
-    const baseGeo = new THREE.BoxGeometry(2.2, 0.16, 2.2);
-    const bladeGeo = new THREE.BoxGeometry(0.28, 1.45, 1.38);
-    const beaconGeo = new THREE.SphereGeometry(0.14, 14, 14);
-
-    const clickableTargets: THREE.Mesh[] = [];
-    const tierVisuals = new Map<
-      TopologyTierId,
-      {
-        baseMat: THREE.MeshStandardMaterial;
-        beaconMat: THREE.MeshStandardMaterial;
-        blades: THREE.Mesh[];
-        bladeMats: THREE.MeshStandardMaterial[];
-        bladeHeights: number[];
-      }
-    >();
-
-    for (const tierId of TIER_ORDER) {
-      const spec = TIER_SPECS[tierId];
-      const bay = new THREE.Group();
-      bay.position.set(spec.anchor.x, 0, spec.anchor.z);
-      scene.add(bay);
-
-      const baseMat = new THREE.MeshStandardMaterial({
-        color: '#1e293b',
-        roughness: 0.36,
-        metalness: 0.35,
-      });
-      const baseMesh = new THREE.Mesh(baseGeo, baseMat);
-      baseMesh.position.y = 0.08;
-      baseMesh.userData = { tierId };
-      bay.add(baseMesh);
-      clickableTargets.push(baseMesh);
-
-      const beaconMat = new THREE.MeshStandardMaterial({
-        color: spec.accentHex,
-        emissive: spec.accentHex,
-        emissiveIntensity: 0.5,
-        roughness: 0.2,
-      });
-      const beacon = new THREE.Mesh(beaconGeo, beaconMat);
-      beacon.position.set(0, 2.15, 0);
-      bay.add(beacon);
-
-      const blades: THREE.Mesh[] = [];
-      const bladeMats: THREE.MeshStandardMaterial[] = [];
-      const bladeHeights: number[] = [];
-
-      for (let b = 0; b < MAX_RENDER_BLADES; b += 1) {
-        const bMat = new THREE.MeshStandardMaterial({
-          color: spec.accentHex,
-          emissive: spec.accentHex,
-          emissiveIntensity: 0.15,
-          roughness: 0.28,
-          metalness: 0.4,
-        });
-        const blade = new THREE.Mesh(bladeGeo, bMat);
-        const col = b % 4;
-        const row = Math.floor(b / 4);
-        blade.position.set(-0.57 + col * 0.38, 0.78, row === 0 ? -0.35 : 0.35);
-        blade.scale.set(1, 0.01, 0.45);
-        blade.userData = { tierId };
-        bay.add(blade);
-        clickableTargets.push(blade);
-        blades.push(blade);
-        bladeMats.push(bMat);
-        bladeHeights.push(0.01);
-      }
-
-      tierVisuals.set(tierId, { baseMat, beaconMat, blades, bladeMats, bladeHeights });
-    }
-
-    // Data-Plane Fiber Optic Rail Tubes
-    const buildRail = (pts: readonly { x: number; y: number; z: number }[], color: string) => {
-      const curve = new THREE.CatmullRomCurve3(pts.map((p) => new THREE.Vector3(p.x, p.y, p.z)));
-      const tube = new THREE.TubeGeometry(curve, 36, 0.045, 8, false);
-      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.35 });
-      const mesh = new THREE.Mesh(tube, mat);
-      scene.add(mesh);
-      return { tube, mat };
-    };
-    const cacheRail = buildRail(telemetry.packetPlan.streams.cacheHit.waypoints, '#059669');
-    const dbRail = buildRail(telemetry.packetPlan.streams.fullStack.waypoints, '#1d4ed8');
-
-    // Instanced HTTP Request Packets (180) + 503 Overload Sparks (96)
-    const pktGeo = new THREE.SphereGeometry(0.11, 8, 8);
-    const pktMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
-    const pktMesh = new THREE.InstancedMesh(pktGeo, pktMat, MAX_PACKET_INSTANCES);
-    scene.add(pktMesh);
-
-    const pktPhases = new Float32Array(MAX_PACKET_INSTANCES);
-    for (let i = 0; i < MAX_PACKET_INSTANCES; i += 1) {
-      pktPhases[i] = i / MAX_PACKET_INSTANCES;
-    }
-
-    const sparkGeo = new THREE.OctahedronGeometry(0.09, 0);
-    const sparkMat = new THREE.MeshBasicMaterial({ color: '#dc2626' });
-    const sparkMesh = new THREE.InstancedMesh(sparkGeo, sparkMat, MAX_SPARK_INSTANCES);
-    scene.add(sparkMesh);
-
-    const sparkSeeds = new Float32Array(MAX_SPARK_INSTANCES * 3);
-    for (let i = 0; i < MAX_SPARK_INSTANCES; i += 1) {
-      sparkSeeds[i * 3] = ((i * 37) % 100) / 100 - 0.5;
-      sparkSeeds[i * 3 + 1] = ((i * 53) % 100) / 100;
-      sparkSeeds[i * 3 + 2] = ((i * 71) % 100) / 100 - 0.5;
-    }
-
-    // Drag Orbit + Click on any Tier to +1 Blade!
-    let isDragging = false;
-    let downX = 0;
-    let downY = 0;
-    let lastX = 0;
-    let orbitYaw = 0;
-    const raycaster = new THREE.Raycaster();
-    const pointer = new THREE.Vector2();
-
-    const onPointerDown = (e: PointerEvent) => {
-      isDragging = true;
-      downX = e.clientX;
-      downY = e.clientY;
-      lastX = e.clientX;
-    };
-    const onPointerMove = (e: PointerEvent) => {
-      if (!isDragging) return;
-      orbitYaw = Math.max(-0.85, Math.min(0.85, orbitYaw + (e.clientX - lastX) * 0.006));
-      lastX = e.clientX;
-    };
-    const onPointerUp = (e: PointerEvent) => {
-      const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
-      isDragging = false;
-      if (moved < 6) {
-        const rect = renderer.domElement.getBoundingClientRect();
-        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        raycaster.setFromCamera(pointer, camera);
-        const hits = raycaster.intersectObjects(clickableTargets, false);
-        const firstHit = hits[0];
-        if (firstHit) {
-          const hitTier = firstHit.object.userData?.tierId as TopologyTierId | undefined;
-          if (hitTier) {
-            setSelectedTier(hitTier);
-            setConfig((prev) => scaleTierBlades(prev, hitTier, 1));
-          }
-        }
-      }
-    };
-
-    renderer.domElement.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = Math.max(300, Math.floor(entry.contentRect.width));
-        const h = Math.max(300, Math.floor(entry.contentRect.height));
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        renderer.setSize(w, h);
-      }
+    const ctrl = mountOxfordAtriumStage({
+      container,
+      initialTelemetry: telemetry,
+      onPickTier: (tierId) => {
+        setSelectedTier(tierId);
+        setConfig((prev) => scaleTierPlusTwo(prev, tierId));
+      },
+      onHoverTier: (hover) => {
+        setHoverInfo(hover);
+      },
     });
-    resizeObserver.observe(container);
 
-    const dummy = new THREE.Object3D();
-    const colEmerald = new THREE.Color('#059669');
-    const colBlue = new THREE.Color('#2563eb');
-    const colAmber = new THREE.Color('#d97706');
-    const colCrimson = new THREE.Color('#dc2626');
-    const colOffline = new THREE.Color('#64748b');
-    const colFull = new THREE.Color('#2563eb');
-    const camTarget = new THREE.Vector3(0, 0.85, -0.25);
-    const desiredCamPos = new THREE.Vector3();
-    const desiredLook = new THREE.Vector3();
-
-    let rafId = 0;
-    let prev = performance.now();
-    let simElapsedSec = 0;
-    const lifecycle = createRafLifecycleController(!document.hidden, true);
-    const fpsTracker = createFpsTelemetryTracker(500);
-
-    // Respect OS prefers-reduced-motion dynamically
-    const motionMql =
-      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : null;
-    reducedMotionRef.current = motionMql ? motionMql.matches : false;
-    const handleReducedMotionChange = (ev: MediaQueryListEvent) => {
-      reducedMotionRef.current = ev.matches;
-    };
-    motionMql?.addEventListener?.('change', handleReducedMotionChange);
-
-    // Wire VIP Pro Studio Play/Pause (Space) & Reset Camera (R) hotkeys
-    resetOrbitRef.current = () => {
-      orbitYaw = 0;
-      setCameraPreset('isometric');
-    };
-    const handleStudioToggleSim = () => {
-      setSimPaused((p) => !p);
-    };
-    const handleStudioResetCam = () => {
-      resetOrbitRef.current?.();
-    };
-    window.addEventListener(STUDIO_EVENTS.toggleSim, handleStudioToggleSim);
-    window.addEventListener(STUDIO_EVENTS.resetCamera, handleStudioResetCam);
-
-    const animate = (now: number) => {
-      if (!lifecycle.shouldRun()) {
-        rafId = 0;
-        return;
-      }
-      rafId = window.requestAnimationFrame(animate);
-      const rawFrameMs = now - prev;
-      const dt = clampFrameDelta(now, prev, 0.05);
-      prev = now;
-      const motionScale = resolveMotionScale(reducedMotionRef.current, simPausedRef.current);
-      const simDt = dt * motionScale;
-      simElapsedSec += simDt;
-
-      // Throttled 500ms Live FPS / Frame-Time update via DOM ref (zero 60Hz React re-renders)
-      const fpsSnap = fpsTracker.recordFrame(rawFrameMs, now);
-      if (fpsSnap && fpsTextRef.current && !simPausedRef.current) {
-        fpsTextRef.current.textContent = reducedMotionRef.current
-          ? `${fpsSnap.label} · RM`
-          : fpsSnap.label;
-      }
-
-      const { telemetry: tel, cameraPreset: camId, selectedTier: selTier } = stateRef.current;
-
-      // Frame-rate-independent smooth camera preset + drag yaw
-      const pose = CAMERA_PRESETS[camId];
-      const cosY = Math.cos(orbitYaw);
-      const sinY = Math.sin(orbitYaw);
-      desiredCamPos.set(
-        pose.position.x * cosY + pose.position.z * sinY,
-        pose.position.y,
-        -pose.position.x * sinY + pose.position.z * cosY
-      );
-      desiredLook.set(pose.target.x, pose.target.y, pose.target.z);
-      const camAlpha = smoothExpAlpha(5.0, dt);
-      camera.position.lerp(desiredCamPos, camAlpha);
-      camTarget.lerp(desiredLook, camAlpha);
-      camera.lookAt(camTarget);
-
-      // Update 5 Tiers: blade height rise + CPU thermal color
-      const lerpK = smoothExpAlpha(7.0, dt);
-      for (const tier of tel.tiers) {
-        const vis = tierVisuals.get(tier.id);
-        if (!vis) continue;
-
-        const statusColor =
-          tier.status === 'offline'
-            ? colOffline
-            : tier.status === 'saturated'
-              ? colCrimson
-              : tier.status === 'elevated'
-                ? colAmber
-                : tier.id === 'redis_cache'
-                  ? colEmerald
-                  : colBlue;
-
-        vis.beaconMat.color.copy(statusColor);
-        vis.beaconMat.emissive.copy(statusColor);
-        vis.beaconMat.emissiveIntensity =
-          tier.status === 'saturated'
-            ? 0.85 + Math.sin(simElapsedSec * 12) * (reducedMotionRef.current ? 0.08 : 0.35)
-            : 0.45;
-        vis.baseMat.color.set(tier.id === selTier ? '#0f172a' : '#334155');
-
-        const visibleBlades = Math.min(MAX_RENDER_BLADES, tier.activeNodes);
-        for (let b = 0; b < MAX_RENDER_BLADES; b += 1) {
-          const bladeMesh = vis.blades[b];
-          const bladeMat = vis.bladeMats[b];
-          if (!bladeMesh || !bladeMat) continue;
-          const prevH = vis.bladeHeights[b] ?? 0.01;
-          const targetScaleY = b < visibleBlades ? 0.72 + (tier.cpuPct / 100) * 0.45 : 0.001;
-          const h = prevH + (targetScaleY - prevH) * lerpK;
-          vis.bladeHeights[b] = h;
-          bladeMesh.visible = h > 0.03;
-          bladeMesh.scale.y = Math.max(0.01, h);
-          bladeMesh.position.y = 0.16 + (1.45 * Math.max(0.01, h)) / 2;
-          bladeMat.color.copy(statusColor);
-          bladeMat.emissive.copy(statusColor);
-          bladeMat.emissiveIntensity = tier.status === 'saturated' ? 0.42 : 0.14;
-        }
-      }
-
-      // Animate Instanced HTTP Request Packets along Cache-Hit & Full-Stack Streams
-      const { cacheHit, fullStack } = tel.packetPlan.streams;
-      const cacheCount = Math.min(100, cacheHit.activeCount);
-      const fullCount = Math.min(MAX_PACKET_INSTANCES - cacheCount, fullStack.activeCount);
-      colFull.set(fullStack.colorHex);
-
-      for (let i = 0; i < MAX_PACKET_INSTANCES; i += 1) {
-        if (i < cacheCount) {
-          const nextPhase = ((pktPhases[i] ?? 0) + simDt * cacheHit.speedUnitsPerSec) % 1;
-          pktPhases[i] = nextPhase;
-          const pt = sampleWaypoints(cacheHit.waypoints, nextPhase);
-          dummy.position.set(pt.x, pt.y + 0.15, pt.z);
-          dummy.scale.setScalar(1.0);
-          dummy.updateMatrix();
-          pktMesh.setMatrixAt(i, dummy.matrix);
-          pktMesh.setColorAt(i, colEmerald);
-        } else if (i < cacheCount + fullCount) {
-          const nextPhase = ((pktPhases[i] ?? 0) + simDt * fullStack.speedUnitsPerSec) % 1;
-          pktPhases[i] = nextPhase;
-          const pt = sampleWaypoints(fullStack.waypoints, nextPhase);
-          dummy.position.set(pt.x, pt.y + 0.15, pt.z);
-          dummy.scale.setScalar(1.08);
-          dummy.updateMatrix();
-          pktMesh.setMatrixAt(i, dummy.matrix);
-          pktMesh.setColorAt(i, colFull);
-        } else {
-          dummy.position.set(0, -10, 0);
-          dummy.scale.setScalar(0.001);
-          dummy.updateMatrix();
-          pktMesh.setMatrixAt(i, dummy.matrix);
-        }
-      }
-      pktMesh.instanceMatrix.needsUpdate = true;
-      if (pktMesh.instanceColor) pktMesh.instanceColor.needsUpdate = true;
-
-      // Animate Crimson 503 Overload Sparks erupting from Saturated Tiers
-      const emitters = tel.packetPlan.sparkEmitters;
-      for (let i = 0; i < MAX_SPARK_INSTANCES; i += 1) {
-        const em = emitters.length > 0 ? emitters[i % emitters.length] : undefined;
-        if (!em) {
-          dummy.position.set(0, -10, 0);
-          dummy.scale.setScalar(0.001);
-          dummy.updateMatrix();
-          sparkMesh.setMatrixAt(i, dummy.matrix);
-        } else {
-          const seedX = sparkSeeds[i * 3] ?? 0;
-          const seedY = sparkSeeds[i * 3 + 1] ?? 0;
-          const seedZ = sparkSeeds[i * 3 + 2] ?? 0;
-          const phase = (simElapsedSec * 1.8 * (0.8 + em.intensity) + seedY) % 1;
-          const sx = em.origin.x + seedX * (1.2 + phase * 1.4);
-          const sy = em.origin.y + phase * (2.6 * em.intensity);
-          const sz = em.origin.z + seedZ * (1.2 + phase * 1.4);
-          dummy.position.set(sx, sy, sz);
-          dummy.scale.setScalar((1 - phase) * 1.35);
-          dummy.rotation.set(phase * 6, phase * 4, 0);
-          dummy.updateMatrix();
-          sparkMesh.setMatrixAt(i, dummy.matrix);
-        }
-      }
-      sparkMesh.instanceMatrix.needsUpdate = true;
-
-      renderer.render(scene, camera);
-    };
-
-    const startLoop = () => {
-      if (!lifecycle.shouldRun() || rafId !== 0) return;
-      prev = performance.now();
-      fpsTracker.reset(prev);
-      rafId = window.requestAnimationFrame(animate);
-    };
-
-    const stopLoop = () => {
-      if (rafId !== 0) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      if (fpsTextRef.current && !lifecycle.shouldRun()) {
-        fpsTextRef.current.textContent = 'IDLE · 0% GPU';
-      }
-    };
-
-    const syncLoopState = () => {
-      if (lifecycle.shouldRun()) {
-        startLoop();
-      } else {
-        stopLoop();
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      lifecycle.setTabVisible(!document.hidden);
-      syncLoopState();
-    };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-
-    let intersectionObserver: IntersectionObserver | null = null;
-    if (typeof IntersectionObserver !== 'undefined') {
-      intersectionObserver = new IntersectionObserver(
-        (entries) => {
-          const entry = entries[0];
-          if (!entry) return;
-          lifecycle.setInViewport(entry.isIntersecting);
-          syncLoopState();
-        },
-        { threshold: 0.05 }
-      );
-      intersectionObserver.observe(stageRootRef.current ?? container);
+    controllerRef.current = ctrl;
+    if (ctrl && fpsSpanRef.current) {
+      ctrl.bindFpsElement(fpsSpanRef.current);
     }
 
-    syncLoopState();
+    const onToggleSim = () => setSimPaused((p) => !p);
+    const onResetCam = () => {
+      setViewMode('atrium_overview');
+      ctrl?.resetCamera();
+    };
+    window.addEventListener(STUDIO_EVENTS.toggleSim, onToggleSim);
+    window.addEventListener(STUDIO_EVENTS.resetCamera, onResetCam);
 
     return () => {
-      lifecycle.markDisposed();
-      stopLoop();
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      intersectionObserver?.disconnect();
-      motionMql?.removeEventListener?.('change', handleReducedMotionChange);
-      window.removeEventListener(STUDIO_EVENTS.toggleSim, handleStudioToggleSim);
-      window.removeEventListener(STUDIO_EVENTS.resetCamera, handleStudioResetCam);
-      resetOrbitRef.current = null;
-      resizeObserver.disconnect();
-      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
-      scene.traverse((obj) => {
-        if (
-          obj instanceof THREE.Mesh ||
-          obj instanceof THREE.Line ||
-          obj instanceof THREE.Points
-        ) {
-          obj.geometry?.dispose();
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else {
-            obj.material?.dispose();
-          }
-        }
-      });
-      baseGeo.dispose();
-      bladeGeo.dispose();
-      beaconGeo.dispose();
-      cacheRail.tube.dispose();
-      cacheRail.mat.dispose();
-      dbRail.tube.dispose();
-      dbRail.mat.dispose();
-      pktGeo.dispose();
-      pktMat.dispose();
-      sparkGeo.dispose();
-      sparkMat.dispose();
-      renderer.dispose();
+      window.removeEventListener(STUDIO_EVENTS.toggleSim, onToggleSim);
+      window.removeEventListener(STUDIO_EVENTS.resetCamera, onResetCam);
+      ctrl?.dispose();
+      controllerRef.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Sync discrete React state mutations to the persistent 3D Atrium stage (zero rAF setState)
+  useEffect(() => {
+    controllerRef.current?.syncState({
+      telemetry,
+      lightingMode,
+      viewMode,
+      selectedTier,
+      paused: simPaused,
+      shieldAlertActive,
+    });
+  }, [telemetry, lightingMode, viewMode, selectedTier, simPaused, shieldAlertActive]);
+
+  const handleFireAstProbe = (preset: AtriumAstProbePreset, idx: number) => {
+    const res = inspectAstSecurityProbe(preset.snippet, preset.runtime);
+    setActiveProbe(preset);
+    setProbeResult(res);
+    setBlockedCount((c) => c + 1);
+    setShieldAlertActive(true);
+    controllerRef.current?.fireAstProbeRipple(idx);
+  };
+
+  const handleRunSurgeAndShieldSimulator = () => {
+    const subclassesPreset = ATRIUM_AST_PROBES[1] ?? ATRIUM_AST_PROBES[0]!;
+    const res = inspectAstSecurityProbe(subclassesPreset.snippet, subclassesPreset.runtime);
+    setConfig((prev) => ({
+      ...prev,
+      rps: 100_000,
+      redisEnabled: false,
+      chaosMode: 'cache_stampede',
+    }));
+    setViewMode('shield_surge');
+    setActiveProbe(subclassesPreset);
+    setProbeResult(res);
+    setBlockedCount((c) => c + 1);
+    setShieldAlertActive(true);
+    controllerRef.current?.fireAstProbeRipple(1);
+    window.dispatchEvent(new CustomEvent(STUDIO_EVENTS.mountWorkbench));
+  };
 
   const triggerChaos = (mode: ChaosMode) => {
     setConfig((prev) => ({
       ...prev,
-      rps: mode === 'cache_stampede' ? Math.max(prev.rps, 40_000) : prev.rps,
+      rps: mode === 'cache_stampede' ? Math.max(prev.rps, 45_000) : Math.max(prev.rps, 32_000),
       redisEnabled: mode === 'cache_stampede' ? false : prev.redisEnabled,
       chaosMode: mode,
     }));
   };
 
   const handleAutoScale = () => {
+    setShieldAlertActive(false);
     setConfig((prev) => computeAutoScaleConfig(prev));
   };
 
-  const statusTone =
-    telemetry.overallStatus === 'saturated'
-      ? 'border-red-600/40 bg-red-600/12 text-red-700 dark:text-red-300'
-      : telemetry.overallStatus === 'elevated'
-        ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
-        : 'border-emerald-600/40 bg-emerald-600/12 text-emerald-700 dark:text-emerald-300';
+  const hoveredTierTelemetry = hoverInfo ? telemetry.tierMap[hoverInfo.tierId] : null;
+  const isVi = locale === 'vi';
+
+  const lightingLabel =
+    lightingMode === 'indigo_scholar'
+      ? isVi
+        ? 'ATRIUM: INDIGO HỌC THUẬT'
+        : 'ATRIUM: INDIGO SCHOLAR'
+      : isVi
+        ? 'ATRIUM: NẮNG CLERESTORY'
+        : 'ATRIUM: CLERESTORY NOON';
+
+  const viewLabel =
+    viewMode === 'vault_cutaway'
+      ? isVi
+        ? 'MẶT CẮT VAULT'
+        : 'VAULT CUTAWAY'
+      : viewMode === 'shield_surge'
+        ? isVi
+          ? 'ĐỈNH TẢI + KHIÊN AST'
+          : 'SURGE + AST SHIELD'
+        : viewMode === 'data_plane'
+          ? isVi
+            ? 'BUS CÁP QUANG'
+            : 'OPTICAL BUS'
+          : isVi
+            ? 'TOÀN CẢNH 4 TẦNG'
+            : '4-TIER OVERVIEW';
 
   return (
-    <div
-      ref={stageRootRef}
-      data-testid="solaris-3d-topology-stage"
-      className="sol-card overflow-hidden rounded-2xl border border-[var(--sol-border-strong)]"
-    >
-      {/* Top Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--sol-border)] bg-[var(--sol-bg)] px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <NetworkScaleIcon className="h-4 w-4 text-blue-700 dark:text-blue-400" />
-          <span className="font-code text-[11px] font-bold uppercase tracking-wider text-[var(--sol-text)]">
-            {locale === 'vi'
-              ? 'SA BÀN KIẾN TRÚC PHÂN TÁN 3D · THREE.JS v4.0'
-              : '3D DISTRIBUTED TOPOLOGY SANDBOX · THREE.JS v4.0'}
-          </span>
-
-          {/* Wave 9 Throttled 500ms Live FPS / Frame-Time Telemetry Pill (Zero 60Hz Re-renders) */}
-          <div
-            data-testid="stage-fps-pill"
-            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-2 py-0.5 font-code text-[9.5px] font-bold text-[var(--sol-text-secondary)]"
-            title={locale === 'vi' ? 'Space: Dừng/Chạy · R: Đặt lại Camera' : 'Space: Pause/Play · R: Reset Camera'}
-          >
-            <span
-              ref={fpsDotRef}
-              className="h-1.5 w-1.5 shrink-0 rounded-full"
-              style={{ backgroundColor: simPaused ? '#f59e0b' : '#10b981' }}
-            />
-            <span ref={fpsTextRef}>60 FPS · 16.7ms</span>
-            <button
-              type="button"
-              data-testid="stage-toggle-sim"
-              onClick={() => setSimPaused((p) => !p)}
-              aria-label={simPaused ? 'Resume 3D topology' : 'Pause 3D topology'}
-              className="ml-0.5 cursor-pointer rounded border border-[var(--sol-border-strong)] bg-[var(--sol-bg)] px-1 text-[8.5px] font-bold uppercase text-[var(--sol-text)] transition-colors hover:border-blue-600"
-            >
-              {simPaused ? (locale === 'vi' ? 'Chạy' : 'Play') : (locale === 'vi' ? 'Dừng' : 'Pause')}
-            </button>
-            <button
-              type="button"
-              data-testid="stage-reset-camera"
-              onClick={() => resetOrbitRef.current?.()}
-              aria-label={locale === 'vi' ? 'Đặt lại camera 3D (R)' : 'Reset 3D camera (R)'}
-              className="cursor-pointer rounded border border-[var(--sol-border-strong)] bg-[var(--sol-bg)] px-1 text-[8.5px] font-bold uppercase text-blue-700 transition-colors hover:border-blue-600 dark:text-blue-400"
-            >
-              R
-            </button>
-          </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1">
-          {(['isometric', 'data_plane', 'db_bottleneck'] as CameraPresetId[]).map((id) => (
-            <button
-              key={id}
-              type="button"
-              data-testid={`solaris-cam-${id}`}
-              onClick={() => setCameraPreset(id)}
-              className={`cursor-pointer rounded-md border px-2 py-0.5 font-code text-[10px] font-bold transition ${
-                cameraPreset === id
-                  ? 'border-blue-700 bg-blue-700 text-white'
-                  : 'border-[var(--sol-border)] bg-[var(--sol-surface)] text-[var(--sol-text-secondary)] hover:border-blue-600'
-              }`}
-            >
-              {CAMERA_PRESETS[id].label[locale]}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Three.js Viewport */}
-      <div className="relative">
+    <div className="mx-auto max-w-[1440px] px-3 py-2.5 sm:px-4">
+      <div className="grid grid-cols-1 items-stretch gap-3 lg:grid-cols-12">
+        {/* ================================================================
+            PRIMARY 3D OXFORD DISTRIBUTED ARCHITECTURE ATRIUM (>=65% width, >=596px height)
+            ================================================================ */}
         <div
-          ref={mountRef}
-          className="h-[310px] w-full cursor-grab active:cursor-grabbing sm:h-[345px]"
-          aria-label="Interactive 3D 5-Tier Distributed Cloud Architecture Sandbox"
-        />
-
-        {/* Top-Left Live SLA Badges */}
-        <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-1.5">
-          <span className={`rounded-lg border px-2.5 py-1 font-code text-[10px] font-extrabold backdrop-blur-sm ${statusTone}`}>
-            P99: {telemetry.endToEndP99Ms.toFixed(1)}ms · 503 DROP: {telemetry.dropRate503Pct.toFixed(2)}%
-          </span>
-          <span className="rounded-lg border border-slate-300/80 bg-white/92 px-2.5 py-1 font-code text-[10px] font-bold text-slate-800">
-            REDIS HIT: {telemetry.cacheHitRatioPct}% · ${telemetry.monthlyCloudCostUsd.toLocaleString('en-US')}/mo
-          </span>
-        </div>
-
-        {/* Bottom Interactive Tier Blades Strip (Click any tier to +1 blade!) */}
-        <div className="absolute bottom-2.5 left-3 right-3 flex flex-wrap items-center gap-1">
-          {telemetry.tiers.map((tier) => {
-            const pillTone =
-              tier.status === 'saturated'
-                ? 'border-red-500 bg-red-600 text-white'
-                : tier.status === 'offline'
-                  ? 'border-slate-500 bg-slate-700 text-slate-200'
-                  : tier.id === selectedTier
-                    ? 'border-blue-700 bg-blue-700 text-white'
-                    : 'border-slate-300/90 bg-white/92 text-slate-800 hover:border-blue-600';
-            return (
-              <button
-                key={tier.id}
-                type="button"
-                data-testid={`solaris-tier-${tier.id}`}
-                onClick={() => {
-                  setSelectedTier(tier.id);
-                  setConfig((prev) => scaleTierBlades(prev, tier.id, 1));
-                }}
-                className={`cursor-pointer rounded-lg border px-2 py-1 font-code text-[10px] font-bold shadow-xs transition ${pillTone}`}
-                title="Click to +1 blade"
-              >
-                {tier.code} {tier.activeNodes}x ({tier.cpuPct.toFixed(0)}%)
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Direct Manipulation Controls: RPS Scrubber + Chaos + 1-Click Auto-Scale */}
-      <div className="space-y-3 border-t border-[var(--sol-border)] bg-[var(--sol-surface)] p-4">
-        <div>
-          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-bold text-[var(--sol-text)]">
-              {locale === 'vi' ? 'Lưu Lượng Truy Cập (RPS)' : 'Incoming Traffic Load'} —{' '}
-              <span className="font-code text-blue-700 dark:text-blue-400">
-                {formatCompactRps(config.rps)} RPS
+          data-testid="solaris-3d-topology-stage"
+          className="flex flex-col overflow-hidden rounded-2xl border border-[#b48a3e]/45 bg-[#192340] shadow-xl lg:col-span-8"
+        >
+          {/* Top Stage Command Bar (Rule 11 solid architectural fill) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#b48a3e]/30 bg-[#161f38] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <NetworkScaleIcon className="h-4 w-4 shrink-0 text-[#d4af62]" />
+              <span className="font-code text-[11px] font-bold tracking-wider text-[#f5efe4]">
+                {isVi
+                  ? 'ATRIUM PHÂN TÁN OXFORD · KHIÊN AST'
+                  : 'OXFORD CLOUD ATRIUM · AST SHIELD'}
               </span>
-            </span>
-            <div className="flex flex-wrap gap-1">
-              {Object.values(TRAFFIC_PRESETS).map((preset) => (
+
+              {/* Single Unified FPS Pill (Rules 3 & 14: ClientPerfTelemetryGuard) */}
+              <div
+                data-testid="stage-fps-pill"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#b48a3e]/40 bg-[#0f172a] px-2 py-0.5 font-code text-[10px] font-bold text-[#f5efe4]"
+              >
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: simPaused ? '#f59e0b' : '#10b981' }}
+                />
+                <span ref={fpsSpanRef}>WARMUP | SW</span>
                 <button
-                  key={preset.id}
                   type="button"
-                  onClick={() => setConfig((prev) => ({ ...prev, rps: preset.rps }))}
-                  className={`cursor-pointer rounded-md border px-2 py-0.5 font-code text-[10px] font-bold transition ${
-                    config.rps === preset.rps
-                      ? 'border-blue-700 bg-blue-700 text-white'
-                      : 'border-[var(--sol-border)] text-[var(--sol-text-secondary)] hover:border-blue-600'
-                  }`}
+                  data-testid="stage-toggle-sim"
+                  onClick={() => setSimPaused((p) => !p)}
+                  className="ml-0.5 cursor-pointer rounded border border-[#b48a3e]/35 bg-[#1e294b] px-1.5 py-0.5 text-[9px] font-bold text-[#f5efe4] hover:border-[#d4af62]"
                 >
-                  {preset.shortLabel}
+                  {simPaused ? (isVi ? 'Chạy' : 'Play') : isVi ? 'Dừng' : 'Pause'}
                 </button>
-              ))}
+                <button
+                  type="button"
+                  data-testid="stage-reset-camera"
+                  onClick={() => {
+                    setViewMode('atrium_overview');
+                    controllerRef.current?.resetCamera();
+                  }}
+                  aria-label="Reset 3D view"
+                  className="cursor-pointer rounded border border-[#b48a3e]/35 bg-[#1e294b] px-1.5 py-0.5 text-[9px] font-bold text-[#d4af62] hover:border-[#f5efe4]"
+                >
+                  R
+                </button>
+              </div>
+            </div>
+
+            {/* Lighting & View Mode Controls (Deterministic Auto-Discovery Targets) */}
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                data-testid="solaris-lighting-toggle"
+                onClick={() =>
+                  setLightingMode((m) =>
+                    m === 'indigo_scholar' ? 'clerestory_noon' : 'indigo_scholar',
+                  )
+                }
+                aria-label={
+                  lightingMode === 'indigo_scholar'
+                    ? 'Noon Clerestory Daylight'
+                    : 'Indigo Evening Atrium'
+                }
+                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                  lightingMode === 'clerestory_noon'
+                    ? 'border-[#d4af62] bg-[#b48a3e] text-[#1a120b]'
+                    : 'border-[#b48a3e]/45 bg-[#233159] text-[#f5efe4] hover:border-[#d4af62]'
+                }`}
+              >
+                {lightingMode === 'indigo_scholar'
+                  ? isVi
+                    ? 'Nắng Clerestory'
+                    : 'Noon Clerestory'
+                  : isVi
+                    ? 'Indigo Học Thuật'
+                    : 'Indigo Atrium'}
+              </button>
+
+              <button
+                type="button"
+                data-testid="solaris-cam-isometric"
+                onClick={() => setViewMode('atrium_overview')}
+                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                  viewMode === 'atrium_overview'
+                    ? 'border-[#d4af62] bg-[#4a2c20] text-[#f5efe4]'
+                    : 'border-[#b48a3e]/30 bg-[#1e294b] text-[#cbd5e1] hover:border-[#d4af62]'
+                }`}
+              >
+                {isVi ? 'Toàn Cảnh' : 'Atrium'}
+              </button>
+
+              <button
+                type="button"
+                data-testid="solaris-view-cutaway"
+                aria-label="Vault Cutaway"
+                onClick={() =>
+                  setViewMode((v) => (v === 'vault_cutaway' ? 'atrium_overview' : 'vault_cutaway'))
+                }
+                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                  viewMode === 'vault_cutaway'
+                    ? 'border-[#10b981] bg-[#059669] text-white'
+                    : 'border-[#b48a3e]/35 bg-[#1e294b] text-[#f5efe4] hover:border-[#10b981]'
+                }`}
+              >
+                {isVi ? 'Mặt Cắt Kho' : 'Vault Cutaway'}
+              </button>
+
+              <button
+                type="button"
+                data-testid="solaris-cam-data_plane"
+                onClick={() => setViewMode('data_plane')}
+                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                  viewMode === 'data_plane'
+                    ? 'border-[#d4af62] bg-[#4a2c20] text-[#f5efe4]'
+                    : 'border-[#b48a3e]/30 bg-[#1e294b] text-[#cbd5e1] hover:border-[#d4af62]'
+                }`}
+              >
+                {isVi ? 'Bus Quang' : 'Bus Rail'}
+              </button>
             </div>
           </div>
-          <input
-            type="range"
-            min={RPS_MIN}
-            max={RPS_MAX}
-            step={1_000}
-            value={config.rps}
-            onChange={(e) => setConfig((prev) => ({ ...prev, rps: Number(e.target.value) }))}
-            aria-label="Incoming requests per second"
-            className="h-2 w-full cursor-pointer accent-blue-700"
-          />
+
+          {/* Persistent WebGL2 Canvas Viewport (>= 596px height on desktop) */}
+          <div className="relative flex-1">
+            <div
+              ref={mountRef}
+              className="h-[400px] w-full cursor-grab active:cursor-grabbing sm:h-[520px] lg:h-[596px]"
+              aria-label="Interactive 3D Oxford Mahogany and Brass 4-Tier Cloud Architecture Atrium"
+            />
+
+            {/* Top-Left Live Architectural Status & SLA Pill (Opaque fill) */}
+            <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-1.5">
+              <span
+                data-testid="atrium-hud-status"
+                className="rounded-lg border border-[#b48a3e]/55 bg-[#151e36]/94 px-2.5 py-1 font-code text-[10px] font-bold text-[#f5efe4]"
+              >
+                {lightingLabel} · {viewLabel}
+              </span>
+              <span
+                className={`rounded-lg border px-2.5 py-1 font-code text-[10px] font-extrabold ${
+                  telemetry.overallStatus === 'saturated'
+                    ? 'border-red-500/70 bg-[#3b1219]/94 text-red-200'
+                    : telemetry.overallStatus === 'elevated'
+                      ? 'border-amber-500/70 bg-[#3a2610]/94 text-amber-200'
+                      : 'border-emerald-500/70 bg-[#0d2e24]/94 text-emerald-200'
+                }`}
+              >
+                P99 {telemetry.endToEndP99Ms.toFixed(1)}ms · 503 {telemetry.dropRate503Pct.toFixed(2)}% · REDIS {telemetry.cacheHitRatioPct}%
+              </span>
+            </div>
+
+            {/* Dynamic 3D Hover Callout (Rule 7: Synchronized live to telemetry, never stale!) */}
+            {hoveredTierTelemetry && hoverInfo && (
+              <div
+                style={{
+                  left: `${Math.min(Math.max(12, hoverInfo.screenX + 12), 580)}px`,
+                  top: `${Math.min(Math.max(48, hoverInfo.screenY - 28), 490)}px`,
+                }}
+                className="pointer-events-none absolute z-20 rounded-xl border border-[#d4af62]/70 bg-[#1a1614]/95 px-3 py-2 font-code text-[10px] text-[#f5efe4] shadow-lg"
+              >
+                <div className="font-bold text-[#d4af62]">
+                  {hoveredTierTelemetry.code} · {hoveredTierTelemetry.name[locale]} ({hoveredTierTelemetry.activeNodes}x)
+                </div>
+                <div className="mt-0.5 text-[#e2e8f0]">
+                  CPU {hoveredTierTelemetry.cpuPct.toFixed(0)}% · {formatCompactRps(hoveredTierTelemetry.loadQps)} QPS · +{hoveredTierTelemetry.latencyContributionMs.toFixed(1)}ms
+                </div>
+                <div className="mt-0.5 text-[9.5px] text-emerald-300">
+                  {isVi ? 'Nhấn trực tiếp để nâng +2 bản sao' : 'Click in 3D to scale +2 replicas'}
+                </div>
+              </div>
+            )}
+
+            {/* Bottom-Left 4-Tier Replica Scaling Strip + Bottom-Right Explicit Zoom Controls */}
+            <div className="pointer-events-none absolute inset-x-3 bottom-3 flex flex-wrap items-end justify-between gap-1.5">
+              <div className="pointer-events-auto flex flex-wrap items-center gap-1">
+                {FOUR_STATION_DISPLAY.map((station) => {
+                  const tier = telemetry.tierMap[station.tierId];
+                  const isSaturated = tier.status === 'saturated';
+                  const isOffline = tier.status === 'offline';
+                  return (
+                    <button
+                      key={station.tierId}
+                      type="button"
+                      data-testid={`solaris-tier-${station.tierId}`}
+                      onClick={() => {
+                        setSelectedTier(station.tierId);
+                        setConfig((prev) => scaleTierPlusTwo(prev, station.tierId));
+                      }}
+                      className={`cursor-pointer rounded-lg border px-1.5 py-0.5 font-code text-[9.5px] font-bold transition sm:px-2 sm:py-1 sm:text-[10px] ${
+                        isSaturated
+                          ? 'border-red-400 bg-[#7f1d1d]/95 text-white'
+                          : isOffline
+                            ? 'border-slate-500 bg-[#1e293b]/95 text-slate-300'
+                            : selectedTier === station.tierId
+                              ? 'border-[#d4af62] bg-[#4a2c20]/95 text-[#f5efe4]'
+                              : 'border-[#b48a3e]/45 bg-[#151e36]/92 text-[#f5efe4] hover:border-[#d4af62]'
+                      }`}
+                    >
+                      <span className="sm:hidden">
+                        {station.mobileLabel} {tier.activeNodes}x
+                      </span>
+                      <span className="hidden sm:inline">
+                        {isVi ? station.shortVi : station.shortEn}: {tier.activeNodes}x (+2)
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Rule 12: Explicit +/- Camera Zoom & Ctrl+Scroll Affordance */}
+              <div className="pointer-events-auto inline-flex items-center gap-1 rounded-lg border border-[#b48a3e]/45 bg-[#151e36]/92 px-1.5 py-0.5 font-code text-[10px] text-[#cbd5e1] sm:px-2 sm:py-1">
+                <span className="hidden sm:inline">{isVi ? 'Ctrl+Cuộn' : 'Ctrl+Scroll'}</span>
+                <button
+                  type="button"
+                  aria-label="Zoom in 3D stage"
+                  onClick={() => controllerRef.current?.stepZoom(-0.1)}
+                  className="cursor-pointer rounded border border-[#b48a3e]/40 bg-[#233159] px-1.5 py-0.5 font-bold text-[#f5efe4] hover:border-[#d4af62]"
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  aria-label="Zoom out 3D stage"
+                  onClick={() => controllerRef.current?.stepZoom(0.1)}
+                  className="cursor-pointer rounded border border-[#b48a3e]/40 bg-[#233159] px-1.5 py-0.5 font-bold text-[#f5efe4] hover:border-[#d4af62]"
+                >
+                  -
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
-        {/* Chaos Injection vs 1-Click Auto-Scale */}
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <button
-            type="button"
-            data-testid="solaris-chaos-stampede"
-            onClick={() => triggerChaos('cache_stampede')}
-            className={`cursor-pointer rounded-xl border px-3 py-2 font-code text-[11px] font-bold transition ${
-              config.chaosMode === 'cache_stampede'
-                ? 'border-red-600 bg-red-600 text-white'
-                : 'border-red-600/35 bg-red-600/8 text-red-700 hover:bg-red-600 hover:text-white dark:text-red-300'
-            }`}
-          >
-            INJECT CACHE STAMPEDE
-          </button>
+        {/* ================================================================
+            DOCKED OXFORD MAHOGANY & PARCHMENT LAB DRAWER (<=34% width)
+            ================================================================ */}
+        <aside className="sol-card flex flex-col justify-between rounded-2xl border border-[#b48a3e]/40 p-4 lg:col-span-4">
+          <div className="space-y-3.5">
+            {/* Compact Oxford Editorial Identity */}
+            <div>
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#b48a3e]/45 bg-[#4a2c20] px-2.5 py-0.5 font-code text-[10px] font-bold text-[#f5efe4]">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span>
+                  {isVi
+                    ? 'SOLARIS v5.0 · SA BÀN CLOUD & AST ZERO-EVAL'
+                    : 'SOLARIS v5.0 · 4-TIER CLOUD & ZERO-EVAL AST'}
+                </span>
+              </div>
+              <h1 className="font-editorial mt-2 text-2xl font-bold leading-tight tracking-tight text-[var(--sol-text)] sm:text-[26px]">
+                {isVi
+                  ? 'Làm Chủ Hệ Thống Phân Tán & Bảo Mật AST.'
+                  : 'Master Distributed Systems & Zero-Eval AST.'}
+              </h1>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--sol-text-secondary)]">
+                {isVi
+                  ? `6 lộ trình chuyên sâu (${totalLessons} bài), định cỡ FAANG, trình chấm AST không dùng eval, lặp SM-2 và chứng chỉ A4 HMAC.`
+                  : `Six production tracks (${totalLessons} modules), FAANG capacity sizing, bounded AST code grading, SM-2 retention, and HMAC A4 credentials.`}
+              </p>
+            </div>
 
-          <button
-            type="button"
-            data-testid="solaris-chaos-dbfailover"
-            onClick={() => triggerChaos('db_failover')}
-            className={`cursor-pointer rounded-xl border px-3 py-2 font-code text-[11px] font-bold transition ${
-              config.chaosMode === 'db_failover'
-                ? 'border-amber-600 bg-amber-600 text-white'
-                : 'border-amber-600/35 bg-amber-600/8 text-amber-800 hover:bg-amber-600 hover:text-white dark:text-amber-300'
-            }`}
-          >
-            DB PRIMARY FAILOVER
-          </button>
+            {/* Primary 1-Click Surge + AST Shield Simulator (Phase 3 Auto-Discovery Target) */}
+            <button
+              type="button"
+              data-testid="solaris-simulator-surge"
+              onClick={handleRunSurgeAndShieldSimulator}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-[#b48a3e] bg-[#4a2c20] px-3.5 py-2.5 text-left font-code text-[11px] font-bold text-[#f5efe4] shadow-md transition hover:bg-[#5c3828]"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <BoltIcon className="h-4 w-4 shrink-0 text-[#d4af62]" />
+                <span>
+                  {isVi
+                    ? 'Mô Phỏng: Đỉnh 100K + Khiên AST'
+                    : 'Simulator: 100K Surge + AST Shield'}
+                </span>
+              </span>
+              <span className="rounded bg-[#b48a3e]/25 px-1.5 py-0.5 text-[9.5px] text-[#f5efe4]">
+                {isVi ? 'TRỰC TIẾP 3D' : 'LIVE 3D'}
+              </span>
+            </button>
 
-          <button
-            type="button"
-            data-testid="solaris-autoscale-btn"
-            onClick={handleAutoScale}
-            className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 font-code text-[11px] font-extrabold text-white shadow-sm transition hover:bg-emerald-700"
-          >
-            <BoltIcon className="h-3.5 w-3.5" />
-            <span>1-CLICK AUTO-SCALE</span>
-          </button>
-        </div>
+            {/* Incoming Traffic RPS Scrubber */}
+            <div className="rounded-xl border border-[var(--sol-border-strong)] bg-[var(--sol-elevated)] p-3">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-xs">
+                <span className="font-bold text-[var(--sol-text)]">
+                  {isVi ? 'Tải Truy Cập' : 'Traffic Load'}:{' '}
+                  <span className="font-code text-[#8b5e1a] dark:text-[#d4af62]">
+                    {formatCompactRps(config.rps)} RPS
+                  </span>
+                </span>
+                <div className="flex flex-wrap gap-1">
+                  {Object.values(TRAFFIC_PRESETS).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setConfig((prev) => ({ ...prev, rps: preset.rps }))}
+                      className={`cursor-pointer rounded border px-1.5 py-0.5 font-code text-[10px] font-bold transition ${
+                        config.rps === preset.rps
+                          ? 'border-[#4a2c20] bg-[#4a2c20] text-[#f5efe4]'
+                          : 'border-[var(--sol-border-strong)] bg-[var(--sol-surface)] text-[var(--sol-text-secondary)]'
+                      }`}
+                    >
+                      {formatCompactRps(preset.rps)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <input
+                type="range"
+                min={RPS_MIN}
+                max={RPS_MAX}
+                step={1_000}
+                value={config.rps}
+                onChange={(e) => setConfig((prev) => ({ ...prev, rps: Number(e.target.value) }))}
+                aria-label="Incoming requests per second"
+                className="h-2 w-full cursor-pointer accent-[#4a2c20]"
+              />
 
-        {/* Telemetry Hint Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--sol-border)] bg-[var(--sol-bg)] px-3 py-2 font-code text-[11px] text-[var(--sol-text-secondary)]">
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldCheckIcon className="h-3.5 w-3.5 text-emerald-600" />
-            <span>
-              {locale === 'vi'
-                ? `Nhấn vào bất kỳ cụm 3D nào để nâng +1 blade · Origin DB: ${formatCompactRps(telemetry.originDbQps)} QPS`
-                : `Click any 3D rack bay to +1 blade · Origin DB Load: ${formatCompactRps(telemetry.originDbQps)} QPS`}
-            </span>
-          </span>
-          <span className="font-bold text-[var(--sol-text)]">
-            {telemetry.successfulRps.toLocaleString('en-US')} OK/s
-          </span>
-        </div>
+              {/* Chaos & Auto-Scale Row */}
+              <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  data-testid="solaris-chaos-stampede"
+                  onClick={() => triggerChaos('cache_stampede')}
+                  className={`cursor-pointer rounded-lg border px-2 py-1.5 font-code text-[10px] font-bold transition ${
+                    config.chaosMode === 'cache_stampede'
+                      ? 'border-red-600 bg-red-700 text-white'
+                      : 'border-red-700/35 bg-red-600/10 text-red-800 dark:text-red-300'
+                  }`}
+                >
+                  {isVi ? 'Sập Cache' : 'Stampede'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="solaris-chaos-dbfailover"
+                  onClick={() => triggerChaos('db_failover')}
+                  className={`cursor-pointer rounded-lg border px-2 py-1.5 font-code text-[10px] font-bold transition ${
+                    config.chaosMode === 'db_failover'
+                      ? 'border-amber-600 bg-amber-700 text-white'
+                      : 'border-amber-700/35 bg-amber-600/10 text-amber-900 dark:text-amber-300'
+                  }`}
+                >
+                  {isVi ? 'Lỗi DB' : 'DB Failover'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="solaris-autoscale-btn"
+                  onClick={handleAutoScale}
+                  className="cursor-pointer rounded-lg bg-emerald-700 px-2 py-1.5 font-code text-[10px] font-extrabold text-white transition hover:bg-emerald-800"
+                >
+                  {isVi ? 'Tự Co Giãn' : 'Auto-Scale'}
+                </button>
+              </div>
+            </div>
+
+            {/* Interactive Zero-Eval AST Security Shield Probes */}
+            <div className="rounded-xl border border-[var(--sol-border-strong)] bg-[var(--sol-elevated)] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span className="inline-flex items-center gap-1 font-code text-[10.5px] font-bold text-[var(--sol-text)]">
+                  <ShieldAlertIcon className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <span>
+                    {isVi ? 'KHIÊN BẢO MẬT AST ZERO-EVAL' : 'ZERO-EVAL AST SHIELD PROBES'}
+                  </span>
+                </span>
+                <span className="font-code text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
+                  {blockedCount} {isVi ? 'đã chặn' : 'blocked'}
+                </span>
+              </div>
+
+              <div className="mt-2 grid grid-cols-2 gap-1.5">
+                {ATRIUM_AST_PROBES.map((probe, idx) => {
+                  const isSel = activeProbe.id === probe.id;
+                  return (
+                    <button
+                      key={probe.id}
+                      type="button"
+                      data-testid={`ast-probe-${probe.id}`}
+                      onClick={() => handleFireAstProbe(probe, idx)}
+                      className={`cursor-pointer rounded-lg border px-2 py-1.5 text-left font-code text-[10px] font-bold transition ${
+                        isSel
+                          ? 'border-[#1e294b] bg-[#1e294b] text-[#f5efe4] dark:border-[#d4af62]'
+                          : 'border-[var(--sol-border-strong)] bg-[var(--sol-surface)] text-[var(--sol-text)] hover:border-[#b48a3e]'
+                      }`}
+                    >
+                      {probe.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-2 rounded-lg border border-emerald-700/35 bg-[#121a2f] px-2.5 py-2 font-code text-[10px] text-[#f5efe4]">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-bold text-rose-300">
+                    HTTP {probeResult.httpStatus} · {probeResult.code}
+                  </span>
+                  <span className="text-emerald-300">{isVi ? 'ĐÃ CHẶN' : 'DEFLECTED'}</span>
+                </div>
+                <div className="mt-0.5 text-[9.5px] leading-snug text-slate-300">
+                  {isVi
+                    ? formatViViolationSummary(probeResult.violations[0])
+                    : (probeResult.violations[0] ?? 'Static AST policy verified')}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Bottom Learner Telemetry & Deep Workbench Actions */}
+          <div className="mt-3 space-y-2 border-t border-[var(--sol-border)] pt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-code text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-bold text-[var(--sol-text)]">
+                <span className="rounded bg-[#1e294b] px-1.5 py-0.5 text-[10px] text-[#f5efe4]">
+                  LV.{levelProgress.level}
+                </span>
+                <span>{levelProgress.currentXp} XP</span>
+              </span>
+              <span className="inline-flex items-center gap-2 text-[var(--sol-text-secondary)]">
+                <span className="inline-flex items-center gap-1">
+                  <LayersIcon className="h-3.5 w-3.5 text-[#b48a3e]" />
+                  {dueCardsCount} SM-2
+                </span>
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                  <ShieldCheckIcon className="h-3.5 w-3.5" />
+                  {learner.solvedChallenges.length}/6 AST
+                </span>
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                data-testid="hero-sandbox-cta"
+                onClick={() => onNavigateTab('sandbox')}
+                className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg bg-[#1e294b] px-2 py-2 text-[11px] font-bold text-[#f5efe4] hover:bg-[#2a3a64]"
+              >
+                <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-[#d4af62]" />
+                <span>{isVi ? 'Phòng Code' : 'Code Lab'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="hero-system-design-cta"
+                onClick={() => onNavigateTab('system-design')}
+                className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-2 py-2 text-[11px] font-bold text-[var(--sol-text)] hover:border-[#b48a3e]"
+              >
+                <span>{isVi ? 'Định Cỡ' : 'Sizing'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onScrollToWorkbench}
+                className="inline-flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-2 py-2 text-[11px] font-bold text-[var(--sol-text)] hover:border-emerald-700"
+              >
+                <AwardIcon className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                <span>{isVi ? '6 Khóa' : '6 Tracks'}</span>
+              </button>
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   );

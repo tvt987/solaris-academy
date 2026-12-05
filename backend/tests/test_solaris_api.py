@@ -823,3 +823,149 @@ def test_capacity_monthly_cost_breakdown_sums_to_total() -> None:
 def test_capacity_rejects_invalid_slider_bounds_with_422(bad_payload: dict) -> None:
     res = client.post("/api/v1/system-design/capacity", json=bad_payload)
     assert res.status_code == 422
+
+
+# ============================================================================
+# 6. CROSS-LANGUAGE GOLDEN VECTORS PARITY (tests/golden_vectors.json)
+# ============================================================================
+
+import ast as _py_ast
+import json as _json
+
+from solaris_api import grader as _grader_mod
+
+GOLDEN_VECTORS_PATH = BACKEND_ROOT.parent / "tests" / "golden_vectors.json"
+
+
+def _load_golden_vectors() -> dict:
+    return _json.loads(GOLDEN_VECTORS_PATH.read_text(encoding="utf-8"))
+
+
+def test_golden_vectors_zero_eval_exec_compile_in_backend_source() -> None:
+    gv = _load_golden_vectors()
+    forbidden = set(gv["zeroEvalInvariants"]["forbiddenPythonBuiltins"])
+    api_dir = BACKEND_ROOT / "solaris_api"
+
+    for py_file in sorted(api_dir.glob("*.py")):
+        tree = _py_ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in _py_ast.walk(tree):
+            if isinstance(node, _py_ast.Call) and isinstance(node.func, _py_ast.Name):
+                assert node.func.id not in forbidden, (
+                    f"Forbidden builtin call '{node.func.id}()' found in {py_file.name}"
+                )
+
+
+def test_golden_vectors_resource_bounds_constants_match_exactly() -> None:
+    gv = _load_golden_vectors()
+    bounds = gv["resourceBounds"]
+    assert _grader_mod.DEFAULT_MAX_STEPS == bounds["maxSteps"] == 10_000
+    assert _grader_mod.MAX_RECURSION_DEPTH == bounds["maxRecursionDepth"] == 64
+    assert _grader_mod.MAX_COLLECTION_SIZE == bounds["maxCollectionSize"] == 10_000
+
+
+def test_golden_vectors_all_10_malicious_ast_payloads_and_subclasses_return_400() -> None:
+    gv = _load_golden_vectors()
+    payloads = [*gv["pythonMaliciousAstPayloads"], gv["pythonSubclassesEscapeProbe"]]
+    assert len(gv["pythonMaliciousAstPayloads"]) == 10
+
+    for vec in payloads:
+        res = client.post(
+            "/api/v1/sandbox/grade",
+            json={
+                "code": vec["code"],
+                "function_name": "f",
+                "test_cases": [{"name": vec["id"], "args": [[1, 2]], "expected": [1, 2]}],
+            },
+        )
+        assert res.status_code == vec["expectedHttpStatus"], vec["id"]
+        detail = res.json()["detail"]
+        assert detail["code"] == vec["expectedCode"], vec["id"]
+        joined = " ".join(detail["violations"])
+        assert vec["expectedViolationSubstring"] in joined, (vec["id"], joined)
+
+
+def test_golden_vectors_bounded_tree_walker_invariants() -> None:
+    gv = _load_golden_vectors()
+    bv = gv["boundedExecutionVectors"]
+
+    for key in (
+        "pythonInfiniteLoop",
+        "pythonDeepRecursion",
+        "pythonOversizedCollection",
+        "pythonOversizedExponent",
+    ):
+        spec = bv[key]
+        res = client.post(
+            "/api/v1/sandbox/grade",
+            json={
+                "code": spec["code"],
+                "function_name": spec["functionName"],
+                "test_cases": [{"name": key, "args": spec["args"], "expected": 0}],
+            },
+        )
+        assert res.status_code == 200, key
+        body = res.json()
+        assert body["passed_all"] is False, key
+        err_msg = body["results"][0]["error"] or ""
+        assert spec["expectedErrorSubstring"] in err_msg, (key, err_msg)
+
+
+def test_golden_vectors_sm2_spaced_repetition_parity() -> None:
+    gv = _load_golden_vectors()
+    sm2 = gv["sm2Vectors"]
+    assert _grader_mod.INITIAL_EASE_FACTOR == sm2["initialEaseFactor"]
+    assert _grader_mod.MIN_EASE_FACTOR == sm2["minEaseFactor"]
+
+    for seq in (sm2["goodSequence"], sm2["easySequence"]):
+        for step in seq:
+            res = client.post(
+                "/api/v1/srs/review",
+                json={
+                    "card_id": "gv-card",
+                    "rating": step["rating"],
+                    "repetitions": step["inRepetitions"],
+                    "interval_days": step["inIntervalDays"],
+                    "ease_factor": step["inEaseFactor"],
+                    "lapses": step["inLapses"],
+                    "reviewed_at": "2026-11-27T00:00:00Z",
+                },
+            )
+            assert res.status_code == 200
+            d = res.json()
+            assert d["repetitions"] == step["outRepetitions"]
+            assert d["interval_days"] == step["outIntervalDays"]
+            assert d["ease_factor"] == step["outEaseFactor"]
+            assert d["lapses"] == step["outLapses"]
+            assert d["is_mastered"] is step["isMastered"]
+            assert d["next_interval_preview"] == step["preview"]
+
+    af = sm2["againFloorSequence"]
+    reps = af["startRepetitions"]
+    interval = af["startIntervalDays"]
+    ef = af["startEaseFactor"]
+    lapses = 0
+    for _ in range(af["iterations"]):
+        res = client.post(
+            "/api/v1/srs/review",
+            json={
+                "card_id": "gv-again",
+                "rating": "again",
+                "repetitions": reps,
+                "interval_days": interval,
+                "ease_factor": ef,
+                "lapses": lapses,
+                "reviewed_at": "2026-11-27T10:00:00Z",
+            },
+        )
+        assert res.status_code == 200
+        d = res.json()
+        reps = d["repetitions"]
+        interval = d["interval_days"]
+        ef = d["ease_factor"]
+        lapses = d["lapses"]
+        assert d["due_at"] == "2026-11-27T10:10:00Z"
+
+    assert reps == af["expectedFinalRepetitions"]
+    assert interval == af["expectedFinalIntervalDays"]
+    assert ef == af["expectedFinalEaseFactor"]
+    assert lapses == af["expectedFinalLapses"]

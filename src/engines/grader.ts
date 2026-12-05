@@ -13,7 +13,7 @@ const FORBIDDEN_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
   { regex: /\b(fetch|XMLHttpRequest|WebSocket|EventSource|navigator)\b/, reason: 'Network APIs are blocked in sandbox' },
   { regex: /\b(localStorage|sessionStorage|indexedDB|cookie)\b/, reason: 'Browser storage access is blocked in sandbox' },
   { regex: /\b(eval|Function|importScripts|require|process)\b/, reason: 'Dynamic code execution or runtime access is blocked' },
-  { regex: /__proto__|prototype\s*\.\s*constructor|constructor\s*\[\s*['"]constructor['"]\s*\]/, reason: 'Prototype chain escape is blocked' },
+  { regex: /__proto__|\.\s*constructor\b|\.\s*prototype\b|prototype\s*\.\s*constructor|constructor\s*\[\s*['"]constructor['"]\s*\]/, reason: 'Prototype chain escape is blocked' },
   { regex: /\bwhile\s*\(\s*(true|1)\s*\)/, reason: 'Unbounded while(true) loop is blocked for deterministic safety' },
 ];
 

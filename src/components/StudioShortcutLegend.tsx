@@ -57,7 +57,7 @@ export function StudioShortcutLegend({
       aria-modal="false"
       aria-label={locale === 'vi' ? 'Phím tắt Solaris Studio' : 'Solaris Studio Keyboard Shortcuts'}
       data-testid="studio-shortcut-legend"
-      className="no-print fixed right-4 bottom-4 z-50 w-[min(92vw,380px)] rounded-2xl border border-[var(--sol-border-strong)] bg-[var(--sol-surface)]/95 p-4 text-[var(--sol-text)] shadow-2xl backdrop-blur-xl"
+      className="no-print fixed right-4 bottom-4 z-50 w-[min(92vw,380px)] rounded-2xl border border-[#b48a3e]/45 bg-[var(--sol-surface)] p-4 text-[var(--sol-text)] shadow-2xl"
     >
       <div className="flex items-center justify-between gap-2 border-b border-[var(--sol-border)] pb-2.5">
         <div>

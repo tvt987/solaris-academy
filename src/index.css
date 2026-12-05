@@ -3,67 +3,69 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-serif: "Newsreader", Georgia, Cambria, "Times New Roman", serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Plus Jakarta Sans", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-serif: Cambria, "Palatino Linotype", "Times New Roman", Georgia, serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
-/* Crisp Oxford Academic Paper (Default Daylight Theme) */
+/* Warm Oxford Library Parchment, Mahogany (#4A2C20) & Satin Antique Brass (#B48A3E) */
 :root {
   color-scheme: light;
-  --sol-bg: #f9fafb;
-  --sol-surface: #ffffff;
-  --sol-elevated: #f1f5f9;
-  --sol-primary: #1d4ed8;
-  --sol-primary-hover: #1e40af;
+  --sol-bg: #f5efe4;
+  --sol-surface: #fbf8f2;
+  --sol-elevated: #ece3d2;
+  --sol-primary: #4a2c20;
+  --sol-primary-hover: #3b2117;
   --sol-emerald: #059669;
-  --sol-border: rgba(15, 23, 42, 0.09);
-  --sol-border-strong: rgba(15, 23, 42, 0.16);
-  --sol-text: #0f172a;
-  --sol-text-secondary: #334155;
-  --sol-text-muted: #64748b;
-  --sol-grid: rgba(29, 78, 216, 0.045);
-  --sol-code-bg: #0f172a;
-  --sol-code-text: #e2e8f0;
-  --sol-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -12px rgba(15, 23, 42, 0.08);
+  --sol-border: rgba(74, 44, 32, 0.14);
+  --sol-border-strong: rgba(74, 44, 32, 0.26);
+  --sol-text: #1c1613;
+  --sol-text-secondary: #4a3c35;
+  --sol-text-muted: #6b5b52;
+  --sol-grid: rgba(180, 138, 62, 0.09);
+  --sol-code-bg: #151e36;
+  --sol-code-text: #f5efe4;
+  --sol-card-shadow: 0 1px 2px rgba(42, 26, 18, 0.06), 0 10px 26px -14px rgba(42, 26, 18, 0.14);
   --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Optional Evening Study Dark Theme */
+/* Deep Scholarly Indigo-Slate (#1E294B) & Antique Brass Evening Theme */
 .dark {
   color-scheme: dark;
-  --sol-bg: #0b1120;
-  --sol-surface: #11192c;
-  --sol-elevated: #17223a;
-  --sol-primary: #3b82f6;
-  --sol-primary-hover: #2563eb;
+  --sol-bg: #12182b;
+  --sol-surface: #18213a;
+  --sol-elevated: #1e294b;
+  --sol-primary: #b48a3e;
+  --sol-primary-hover: #d4af62;
   --sol-emerald: #10b981;
-  --sol-border: rgba(148, 163, 184, 0.15);
-  --sol-border-strong: rgba(148, 163, 184, 0.28);
-  --sol-text: #f8fafc;
-  --sol-text-secondary: #cbd5e1;
-  --sol-text-muted: #94a3b8;
-  --sol-grid: rgba(59, 130, 246, 0.06);
-  --sol-code-bg: #070c17;
-  --sol-code-text: #e2e8f0;
-  --sol-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.25), 0 10px 28px -12px rgba(0, 0, 0, 0.45);
+  --sol-border: rgba(180, 138, 62, 0.20);
+  --sol-border-strong: rgba(180, 138, 62, 0.36);
+  --sol-text: #f5efe4;
+  --sol-text-secondary: #d5cbb8;
+  --sol-text-muted: #9da8c4;
+  --sol-grid: rgba(180, 138, 62, 0.07);
+  --sol-code-bg: #0c1222;
+  --sol-code-text: #f5efe4;
+  --sol-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 30px -12px rgba(0, 0, 0, 0.55);
 }
 
+/* Rule 12: Native CSS scroll only, overflow-x: clip, zero html/body overscroll trap */
 html {
-  scroll-behavior: smooth;
-  overscroll-behavior: contain;
   overflow-x: clip;
 }
 
 body {
   margin: 0;
-  overscroll-behavior: contain;
   font-family: var(--font-sans);
   background-color: var(--sol-bg);
   color: var(--sol-text);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow-x: clip;
+}
+
+.scroll-contain {
+  overscroll-behavior: contain;
 }
 
 .sol-grid-backdrop {
@@ -77,6 +79,7 @@ body {
   background-color: var(--sol-surface);
   border: 1px solid var(--sol-border);
   box-shadow: var(--sol-card-shadow);
+  transition: border-color 200ms var(--ease-silk), box-shadow 220ms var(--ease-silk);
 }
 
 .sol-elevated {
@@ -175,12 +178,12 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.32);
+  background: rgba(120, 92, 62, 0.34);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.52);
+  background: rgba(120, 92, 62, 0.54);
 }
 
 /* A4 Landscape Archival Print Stylesheet */
@@ -225,21 +228,13 @@ body {
   }
 }
 
-/* Wave 9 GPU Compositing, Silky Easing & Below-the-Fold Paint Containment */
+/* Below-the-Fold Paint Containment */
 main > section:not(:first-of-type) {
   content-visibility: auto;
   contain-intrinsic-size: auto 720px;
 }
 
-.sol-card {
-  transition: border-color 200ms var(--ease-silk), box-shadow 220ms var(--ease-silk);
-}
-
 @media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto !important;
-  }
-
   *,
   *::before,
   *::after {
