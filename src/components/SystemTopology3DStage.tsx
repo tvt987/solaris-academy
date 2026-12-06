@@ -5,6 +5,16 @@ import {
   type AstPolicyProbeResult,
   type AtriumAstProbePreset,
 } from '../engines/astPolicyEngine';
+import {
+  CAMPUS_PHASE_LIST,
+  createInitialCampusDirectorState,
+  getCampusPhaseSpec,
+  selectCampusPhase,
+  stepCampusDirector,
+  toggleCampusAutoCycle,
+  type CampusActivityPhaseId,
+  type CampusDirectorState,
+} from '../engines/campusActivityDirector';
 import type { LevelProgress } from '../engines/progression';
 import { STUDIO_EVENTS } from '../engines/studioRuntime';
 import {
@@ -102,6 +112,9 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
   const [selectedTier, setSelectedTier] = useState<TopologyTierId>('sharded_db');
   const [simPaused, setSimPaused] = useState<boolean>(false);
   const [hoverInfo, setHoverInfo] = useState<AtriumHoverReadout | null>(null);
+  const [directorState, setDirectorState] = useState<CampusDirectorState>(() =>
+    createInitialCampusDirectorState('lecture_brief', true),
+  );
 
   const initialProbe = ATRIUM_AST_PROBES[0]!;
   const [activeProbe, setActiveProbe] = useState<AtriumAstProbePreset>(initialProbe);
@@ -164,6 +177,18 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Auto-cycle Living Lecture phases cleanly with a single timer (zero periodic re-renders)
+  useEffect(() => {
+    if (!directorState.autoCycle || simPaused) return;
+    const durationSec = getCampusPhaseSpec(directorState.phase).durationSec;
+    const timerId = window.setTimeout(() => {
+      setDirectorState((prev) => stepCampusDirector(prev, durationSec));
+    }, Math.round(durationSec * 1000));
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [directorState.autoCycle, directorState.phase, simPaused]);
+
   // Sync discrete React state mutations to the persistent 3D Atrium stage (zero rAF setState)
   useEffect(() => {
     controllerRef.current?.syncState({
@@ -173,8 +198,25 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
       selectedTier,
       paused: simPaused,
       shieldAlertActive,
+      activityPhase: directorState.phase,
     });
-  }, [telemetry, lightingMode, viewMode, selectedTier, simPaused, shieldAlertActive]);
+  }, [
+    telemetry,
+    lightingMode,
+    viewMode,
+    selectedTier,
+    simPaused,
+    shieldAlertActive,
+    directorState.phase,
+  ]);
+
+  const handleSelectCampusPhase = (phaseId: CampusActivityPhaseId) => {
+    setDirectorState((prev) => selectCampusPhase(prev, phaseId, { disableAutoCycle: true }));
+  };
+
+  const handleToggleCampusAutoCycle = () => {
+    setDirectorState((prev) => toggleCampusAutoCycle(prev));
+  };
 
   const handleFireAstProbe = (preset: AtriumAstProbePreset, idx: number) => {
     const res = inspectAstSecurityProbe(preset.snippet, preset.runtime);
@@ -218,6 +260,7 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
   };
 
   const hoveredTierTelemetry = hoverInfo ? telemetry.tierMap[hoverInfo.tierId] : null;
+  const activePhaseSpec = getCampusPhaseSpec(directorState.phase);
   const isVi = locale === 'vi';
 
   const lightingLabel =
@@ -254,7 +297,7 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
             ================================================================ */}
         <div
           data-testid="solaris-3d-topology-stage"
-          className="flex flex-col overflow-hidden rounded-2xl border border-[#b48a3e]/45 bg-[#192340] shadow-xl lg:col-span-8"
+          className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-[#b48a3e]/45 bg-[#192340] shadow-xl lg:col-span-8"
         >
           {/* Top Stage Command Bar (Rule 11 solid architectural fill) */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#b48a3e]/30 bg-[#161f38] px-3 py-2">
@@ -480,6 +523,68 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                   -
                 </button>
               </div>
+            </div>
+          </div>
+
+          {/* Oxford Atrium Living Lecture Bar (Wave 18 Multi-Step Choreography Director) */}
+          <div
+            data-testid="oxford-living-lecture-bar"
+            className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-[#b48a3e]/35 bg-[#121a30] px-3 py-2"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: activePhaseSpec.accentHex }}
+              />
+              <span className="shrink-0 font-code text-[10px] font-bold tracking-wider text-[#d4af62]">
+                {isVi ? 'GIẢNG ĐƯỜNG 3D' : 'LIVING LECTURE'}
+              </span>
+              <span className="hidden truncate font-code text-[10px] text-[#cbd5e1] xl:inline">
+                {activePhaseSpec.summary[locale]}
+              </span>
+            </div>
+
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
+              {CAMPUS_PHASE_LIST.map((spec) => {
+                const isActive = directorState.phase === spec.id;
+                return (
+                  <button
+                    key={spec.id}
+                    type="button"
+                    data-testid={`campus-phase-${spec.id}`}
+                    aria-pressed={isActive}
+                    onClick={() => handleSelectCampusPhase(spec.id)}
+                    className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                      isActive
+                        ? 'border-[#d4af62] bg-[#4a2c20] text-[#f5efe4] shadow-sm'
+                        : 'border-[#b48a3e]/35 bg-[#1b2645] text-[#cbd5e1] hover:border-[#d4af62] hover:text-[#f5efe4]'
+                    }`}
+                  >
+                    <span className="mr-1 text-[#d4af62]">{spec.stepNumber}.</span>
+                    <span>{spec.label[locale]}</span>
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                data-testid="campus-autocycle-toggle"
+                aria-pressed={directorState.autoCycle}
+                onClick={handleToggleCampusAutoCycle}
+                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                  directorState.autoCycle
+                    ? 'border-emerald-500/70 bg-[#0d2e24] text-emerald-200'
+                    : 'border-[#b48a3e]/30 bg-[#18223d] text-[#94a3b8] hover:border-[#d4af62] hover:text-[#f5efe4]'
+                }`}
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    backgroundColor: directorState.autoCycle ? '#10b981' : '#64748b',
+                  }}
+                />
+                <span>{isVi ? 'Tự Động' : 'Auto-Cycle'}</span>
+              </button>
             </div>
           </div>
         </div>

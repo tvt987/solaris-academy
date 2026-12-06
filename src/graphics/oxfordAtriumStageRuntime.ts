@@ -1,6 +1,8 @@
 import * as THREE from 'three';
+import type { CampusActivityPhaseId } from '../engines/campusActivityDirector';
 import type { TopologyTelemetry, TopologyTierId } from '../engines/systemTopology3dEngine';
 import { ClientPerfTelemetryGuard, type TextContentTarget } from './clientPerfTelemetryGuard';
+import { createLivingAtriumActors } from './livingAtriumActors';
 import {
   createAstFirewallShieldMaterial,
   createNodeThermalLoadMaterial,
@@ -54,6 +56,7 @@ export interface OxfordAtriumStageController {
     selectedTier: TopologyTierId;
     paused: boolean;
     shieldAlertActive: boolean;
+    activityPhase?: CampusActivityPhaseId;
   }): void;
   fireAstProbeRipple(originIndex?: number): void;
   stepZoom(deltaZoom: number): void;
@@ -81,10 +84,10 @@ const VIEW_POSES: Record<
   AtriumViewMode,
   { pos: [number, number, number]; target: [number, number, number] }
 > = {
-  atrium_overview: { pos: [0.35, 8.35, 13.4], target: [0.1, 1.35, -0.05] },
+  atrium_overview: { pos: [0.25, 7.65, 16.4], target: [0.0, 1.45, 1.85] },
   vault_cutaway: { pos: [7.55, 3.85, 5.45], target: [4.55, 1.35, 0.45] },
   data_plane: { pos: [-9.2, 3.45, 7.6], target: [0.65, 1.25, -0.15] },
-  shield_surge: { pos: [-2.85, 7.65, 13.8], target: [0.25, 1.65, -0.1] },
+  shield_surge: { pos: [-2.85, 7.65, 15.8], target: [0.25, 1.65, 1.1] },
 };
 
 const PROBE_ORIGINS: ReadonlyArray<[number, number, number]> = [
@@ -282,11 +285,11 @@ export function mountOxfordAtriumStage(options: {
   const shadowRes = isSwiftShader ? 512 : 1024;
   keyLight.shadow.mapSize.set(shadowRes, shadowRes);
   keyLight.shadow.camera.near = 2;
-  keyLight.shadow.camera.far = 34;
-  keyLight.shadow.camera.left = -9.5;
-  keyLight.shadow.camera.right = 9.5;
-  keyLight.shadow.camera.top = 7.5;
-  keyLight.shadow.camera.bottom = -7.5;
+  keyLight.shadow.camera.far = 38;
+  keyLight.shadow.camera.left = -10.5;
+  keyLight.shadow.camera.right = 10.5;
+  keyLight.shadow.camera.top = 9.0;
+  keyLight.shadow.camera.bottom = -9.0;
   keyLight.shadow.bias = -0.0006;
   scene.add(keyLight);
 
@@ -450,9 +453,9 @@ export function mountOxfordAtriumStage(options: {
   );
   scene.add(galleryEntablature);
 
-  // Grounded Oxford Atrium Gallery Floor Terrace beneath all 10 colonnade bases & plinth
+  // Grounded Oxford Atrium Gallery Floor Terrace beneath all 10 colonnade bases, plinth & amphitheater court
   const galleryFloorGeo = trackGeo(new THREE.CylinderGeometry(12.6, 13.0, 0.24, 32));
-  galleryFloorGeo.scale(1.0, 1.0, 0.68);
+  galleryFloorGeo.scale(1.0, 1.0, 0.74);
   normalizeBoxUv(galleryFloorGeo, 0.35);
   const galleryFloor = markHero(new THREE.Mesh(galleryFloorGeo, mats.indigoSlateMat));
   galleryFloor.position.set(0, -0.1, -0.95);
@@ -776,6 +779,15 @@ export function mountOxfordAtriumStage(options: {
   scene.add(sparkMesh);
 
   // ==========================================================================
+  // WAVE 18 LIVING OXFORD ATRIUM ACTORS (Professor, Lectern, 4 Scholars, Drone)
+  // ==========================================================================
+  const livingActors = createLivingAtriumActors(mats);
+  scene.add(livingActors.root);
+  for (const obj of livingActors.heroObjects) {
+    heroMeshes.push(obj);
+  }
+
+  // ==========================================================================
   // State, Camera Rig, Raycast & Rule 13 5-Ray Frustum Line-of-Sight Stencil
   // ==========================================================================
   let currentTelemetry = initialTelemetry;
@@ -784,6 +796,7 @@ export function mountOxfordAtriumStage(options: {
   let selectedTier: TopologyTierId = 'sharded_db';
   let paused = false;
   let shieldAlertActive = false;
+  let activityPhase: CampusActivityPhaseId = 'lecture_brief';
 
   let daylightMix = 0.0;
   let cutMix = 0.0;
@@ -1400,6 +1413,9 @@ export function mountOxfordAtriumStage(options: {
       }
     }
     sparkMesh.instanceMatrix.needsUpdate = true;
+
+    // Update Wave 18 Living Oxford Atrium Actors (Professor, 4 Scholars, Orbital Hologram, Drone)
+    livingActors.update(simDt, simElapsedSec, daylightMix, isSwiftShader);
   };
 
   const tickFrame = (nowMs: number): void => {
@@ -1645,6 +1661,8 @@ export function mountOxfordAtriumStage(options: {
       const prevView = viewMode;
       const lightingChanged = next.lightingMode !== lightingMode;
       const viewChanged = next.viewMode !== viewMode;
+      const nextPhase = next.activityPhase ?? activityPhase;
+      const phaseChanged = nextPhase !== activityPhase;
       const nodesChanged =
         next.telemetry.config.cdnNodes !== currentTelemetry.config.cdnNodes ||
         next.telemetry.config.gatewayNodes !== currentTelemetry.config.gatewayNodes ||
@@ -1658,6 +1676,14 @@ export function mountOxfordAtriumStage(options: {
       viewMode = next.viewMode;
       selectedTier = next.selectedTier;
       shieldAlertActive = next.shieldAlertActive;
+      activityPhase = nextPhase;
+
+      if (phaseChanged) {
+        livingActors.setPhase(activityPhase, isSwiftShader);
+        if (!isSwiftShader) {
+          shadowDirty = true;
+        }
+      }
 
       if (lightingChanged) {
         pmremRig.applyMode(scene, lightingMode);
@@ -1708,7 +1734,7 @@ export function mountOxfordAtriumStage(options: {
         }
       }
 
-      if (viewChanged || lightingChanged || nodesChanged) {
+      if (viewChanged || lightingChanged || nodesChanged || phaseChanged) {
         losDirty = true;
         requestImmediateInteractiveFrame();
       }
@@ -1779,6 +1805,7 @@ export function mountOxfordAtriumStage(options: {
 
       perfGuard.dispose();
       pmremRig.dispose();
+      livingActors.dispose();
       mats.dispose();
       for (const d of disposables) {
         d.dispose();
