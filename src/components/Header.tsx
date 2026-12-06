@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { LevelProgress } from '../engines/progression';
 import type { Currency, Locale, ThemeMode, WorkspaceTab } from '../types/lms';
 import {
@@ -29,7 +30,7 @@ export interface HeaderProps {
   onToggleShortcuts?: () => void;
 }
 
-export function Header({
+export const Header = memo(function Header({
   locale,
   currency,
   theme,
@@ -240,4 +241,4 @@ export function Header({
       </nav>
     </header>
   );
-}
+});

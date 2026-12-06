@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { LevelProgress } from '../engines/progression';
 import type { LearnerState, Locale, WorkspaceTab } from '../types/lms';
 import SystemTopology3DStage from './SystemTopology3DStage';
@@ -12,7 +13,7 @@ export interface HeroSectionProps {
   onScrollToWorkbench: () => void;
 }
 
-export function HeroSection({
+export const HeroSection = memo(function HeroSection({
   locale,
   learner,
   levelProgress,
@@ -34,4 +35,4 @@ export function HeroSection({
       />
     </section>
   );
-}
+});

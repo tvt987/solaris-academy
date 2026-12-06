@@ -541,7 +541,7 @@ function bakeAtriumEnv(
   strips: ReadonlyArray<{ pos: [number, number, number]; size: [number, number]; hex: string; intensity: number }>,
 ): THREE.WebGLRenderTarget {
   const envScene = new THREE.Scene();
-  const domeGeo = new THREE.SphereGeometry(40, 24, 16);
+  const domeGeo = new THREE.SphereGeometry(40, 14, 10);
   const domeMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,

@@ -122,7 +122,7 @@ export default function WorkbenchDeep({
         </div>
       </div>
 
-      {activeTab === 'catalog' && (
+      <div className={activeTab === 'catalog' ? 'block' : 'hidden'}>
         <CatalogSection
           courses={COURSES}
           locale={locale}
@@ -137,13 +137,13 @@ export default function WorkbenchDeep({
           onToggleCart={onToggleCart}
           onNotify={onNotify}
         />
-      )}
+      </div>
 
       {activeTab === 'algorithms' && <AlgorithmVisualizerLab locale={locale} />}
 
-      {activeTab === 'system-design' && (
+      <div className={activeTab === 'system-design' ? 'block' : 'hidden'}>
         <SystemDesignCapacityLab locale={locale} onNotify={onNotify} />
-      )}
+      </div>
 
       {activeTab === 'sandbox' && (
         <CodeSandboxLab

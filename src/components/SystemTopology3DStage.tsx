@@ -114,6 +114,7 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const fpsSpanRef = useRef<HTMLSpanElement | null>(null);
   const controllerRef = useRef<OxfordAtriumStageController | null>(null);
+  const rpsScrubTimerRef = useRef<number | null>(null);
 
   const telemetry = useMemo(() => computeTopologyTelemetry(deferredConfig), [deferredConfig]);
 
@@ -152,6 +153,9 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
     window.addEventListener(STUDIO_EVENTS.resetCamera, onResetCam);
 
     return () => {
+      if (rpsScrubTimerRef.current !== null) {
+        window.clearTimeout(rpsScrubTimerRef.current);
+      }
       window.removeEventListener(STUDIO_EVENTS.toggleSim, onToggleSim);
       window.removeEventListener(STUDIO_EVENTS.resetCamera, onResetCam);
       ctrl?.dispose();
@@ -565,7 +569,13 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                 onChange={(e) => {
                   const nextRps = Number(e.target.value);
                   setSliderRps(nextRps);
-                  startTransition(() => setConfig((prev) => ({ ...prev, rps: nextRps })));
+                  if (rpsScrubTimerRef.current !== null) {
+                    window.clearTimeout(rpsScrubTimerRef.current);
+                  }
+                  rpsScrubTimerRef.current = window.setTimeout(() => {
+                    rpsScrubTimerRef.current = null;
+                    startTransition(() => setConfig((prev) => ({ ...prev, rps: nextRps })));
+                  }, 36);
                 }}
                 aria-label="Incoming requests per second"
                 className="h-2 w-full cursor-pointer accent-[#4a2c20]"

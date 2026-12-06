@@ -1,4 +1,4 @@
-import { memo, startTransition, useDeferredValue, useMemo, useState } from 'react';
+import { memo, startTransition, useEffect, useMemo, useRef, useState } from 'react';
 import type { Locale } from '../types/lms';
 import { tCopy } from '../data/i18n';
 import {
@@ -96,16 +96,27 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
 
   const initialBlueprint = SYSTEM_DESIGN_BLUEPRINTS[0]!;
   const [inputs, setInputs] = useState<CapacityInputs>({ ...initialBlueprint.defaultInputs });
+  const [committedInputs, setCommittedInputs] = useState<CapacityInputs>({
+    ...initialBlueprint.defaultInputs,
+  });
   const [fleet, setFleet] = useState<ProvisionedFleet>({ ...initialBlueprint.baselineFleet });
-  const deferredInputs = useDeferredValue(inputs);
-  const deferredFleet = useDeferredValue(fleet);
   const [selectedTierId, setSelectedTierId] = useState<TierId>('database');
   const [autoScaleSummary, setAutoScaleSummary] = useState<string | null>(null);
+  const scrubTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (scrubTimerRef.current !== null) {
+        window.clearTimeout(scrubTimerRef.current);
+      }
+    },
+    [],
+  );
 
   const activeBlueprint = useMemo(() => getBlueprint(inputs.blueprintId), [inputs.blueprintId]);
   const estimate = useMemo(
-    () => computeCapacityEstimate(deferredInputs, deferredFleet),
-    [deferredInputs, deferredFleet],
+    () => computeCapacityEstimate(committedInputs, fleet),
+    [committedInputs, fleet],
   );
 
   const selectedTier: TierHealth = useMemo(
@@ -117,17 +128,46 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
 
   const handleSelectBlueprint = (id: BlueprintId) => {
     const bp = getBlueprint(id);
+    if (scrubTimerRef.current !== null) {
+      window.clearTimeout(scrubTimerRef.current);
+      scrubTimerRef.current = null;
+    }
+    setInputs({ ...bp.defaultInputs });
     startTransition(() => {
-      setInputs({ ...bp.defaultInputs });
+      setCommittedInputs({ ...bp.defaultInputs });
       setFleet({ ...bp.baselineFleet });
       setAutoScaleSummary(null);
       setSelectedTierId('database');
     });
   };
 
-  const updateInput = <K extends keyof CapacityInputs>(key: K, value: CapacityInputs[K]) => {
-    setInputs((prev) => ({ ...prev, [key]: value }));
-    setAutoScaleSummary(null);
+  const updateInput = <K extends keyof CapacityInputs>(
+    key: K,
+    value: CapacityInputs[K],
+    immediate = false,
+  ) => {
+    setInputs((prev) => {
+      const next = { ...prev, [key]: value };
+      if (scrubTimerRef.current !== null) {
+        window.clearTimeout(scrubTimerRef.current);
+        scrubTimerRef.current = null;
+      }
+      if (immediate) {
+        startTransition(() => {
+          setCommittedInputs(next);
+          setAutoScaleSummary(null);
+        });
+      } else {
+        scrubTimerRef.current = window.setTimeout(() => {
+          scrubTimerRef.current = null;
+          startTransition(() => {
+            setCommittedInputs(next);
+            setAutoScaleSummary(null);
+          });
+        }, 140);
+      }
+      return next;
+    });
   };
 
   const handleAutoScale = () => {
@@ -205,7 +245,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
       },
       {
         key: 'app',
-        label: APP_RUNTIME_SPECS[deferredInputs.runtime].label,
+        label: APP_RUNTIME_SPECS[committedInputs.runtime].label,
         usd: estimate.costBreakdown.appFleetUsd,
         color: 'bg-blue-700 dark:bg-blue-500',
       },
@@ -222,7 +262,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
         color: 'bg-emerald-600 dark:bg-emerald-500',
       },
     ],
-    [estimate.costBreakdown, deferredInputs.runtime],
+    [estimate.costBreakdown, committedInputs.runtime],
   );
 
   const totalCost = Math.max(1, estimate.costBreakdown.totalMonthlyUsd);
@@ -287,56 +327,62 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
       </div>
 
       {/* 3 FAANG Blueprint Selector Cards */}
-      <div className="mt-6">
-        <div className="mb-2.5 font-code text-[11px] font-bold tracking-wider text-[var(--sol-text-muted)]">
-          {sd.blueprintHeading}
-        </div>
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          {SYSTEM_DESIGN_BLUEPRINTS.map((bp) => {
-            const active = bp.id === inputs.blueprintId;
-            return (
-              <button
-                key={bp.id}
-                type="button"
-                data-testid={`blueprint-btn-${bp.id}`}
-                onClick={() => handleSelectBlueprint(bp.id)}
-                className={`sol-card group flex flex-col justify-between rounded-2xl p-4 text-left transition-all ${
-                  active
-                    ? 'border-blue-700 ring-2 ring-blue-700/20 dark:border-blue-500 dark:ring-blue-500/25'
-                    : 'hover:border-blue-700/45'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-code text-[10px] font-bold tracking-wider ${
-                        active
-                          ? 'bg-blue-700 text-white dark:bg-blue-600'
-                          : 'bg-[var(--sol-elevated)] text-[var(--sol-text-secondary)]'
-                      }`}
-                    >
-                      <BlueprintIcon id={bp.id} className="h-3 w-3" />
-                      {bp.badge}
-                    </span>
-                    <span className="font-code text-[10px] font-semibold text-[var(--sol-text-muted)]">
-                      {bp.writesPerDauPerDay} W/DAU/d
-                    </span>
-                  </div>
-                  <h3 className="font-editorial mt-2.5 text-lg font-semibold leading-snug text-[var(--sol-text)]">
-                    {bp.name[locale]}
-                  </h3>
-                  <p className="mt-1 text-xs leading-relaxed text-[var(--sol-text-secondary)]">
-                    {bp.subtitle[locale]}
-                  </p>
-                </div>
-                <p className="mt-3 border-t border-[var(--sol-border)] pt-2.5 text-[11px] leading-relaxed text-[var(--sol-text-muted)]">
-                  {bp.interviewPrompt[locale]}
-                </p>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      {useMemo(
+        () => (
+          <div className="mt-6">
+            <div className="mb-2.5 font-code text-[11px] font-bold tracking-wider text-[var(--sol-text-muted)]">
+              {sd.blueprintHeading}
+            </div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              {SYSTEM_DESIGN_BLUEPRINTS.map((bp) => {
+                const active = bp.id === inputs.blueprintId;
+                return (
+                  <button
+                    key={bp.id}
+                    type="button"
+                    data-testid={`blueprint-btn-${bp.id}`}
+                    onClick={() => handleSelectBlueprint(bp.id)}
+                    className={`sol-card group flex flex-col justify-between rounded-2xl p-4 text-left transition-colors ${
+                      active
+                        ? 'border-blue-700 ring-2 ring-blue-700/20 dark:border-blue-500 dark:ring-blue-500/25'
+                        : 'hover:border-blue-700/45'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-code text-[10px] font-bold tracking-wider ${
+                            active
+                              ? 'bg-blue-700 text-white dark:bg-blue-600'
+                              : 'bg-[var(--sol-elevated)] text-[var(--sol-text-secondary)]'
+                          }`}
+                        >
+                          <BlueprintIcon id={bp.id} className="h-3 w-3" />
+                          {bp.badge}
+                        </span>
+                        <span className="font-code text-[10px] font-semibold text-[var(--sol-text-muted)]">
+                          {bp.writesPerDauPerDay} W/DAU/d
+                        </span>
+                      </div>
+                      <h3 className="font-editorial mt-2.5 text-lg font-semibold leading-snug text-[var(--sol-text)]">
+                        {bp.name[locale]}
+                      </h3>
+                      <p className="mt-1 text-xs leading-relaxed text-[var(--sol-text-secondary)]">
+                        {bp.subtitle[locale]}
+                      </p>
+                    </div>
+                    <p className="mt-3 border-t border-[var(--sol-border)] pt-2.5 text-[11px] leading-relaxed text-[var(--sol-text-muted)]">
+                      {bp.interviewPrompt[locale]}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [inputs.blueprintId, locale],
+      )}
 
       {/* Main Split Workspace: Left Sliders (5 cols) + Right SVG Topology & KPIs (7 cols) */}
       <div className="mt-6 grid grid-cols-1 gap-6 xl:grid-cols-12">
@@ -388,7 +434,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                         key={stop}
                         type="button"
                         data-testid={`sd-dau-preset-${formatDau(stop)}`}
-                        onClick={() => updateInput('dau', stop)}
+                        onClick={() => updateInput('dau', stop, true)}
                         className={`rounded-md border px-2 py-0.5 font-code text-[10px] font-bold transition-colors ${
                           isSelected
                             ? 'border-blue-700 bg-blue-700 text-white dark:border-blue-500 dark:bg-blue-600'
@@ -559,8 +605,8 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                         key={rtKey}
                         type="button"
                         data-testid={`sd-runtime-${rtKey}`}
-                        onClick={() => updateInput('runtime', rtKey)}
-                        className={`rounded-xl border px-2.5 py-2 text-center transition-all ${
+                        onClick={() => updateInput('runtime', rtKey, true)}
+                        className={`rounded-xl border px-2.5 py-2 text-center transition-colors ${
                           active
                             ? 'border-blue-700 bg-blue-700 text-white shadow-sm dark:border-blue-500 dark:bg-blue-600'
                             : 'border-[var(--sol-border-strong)] bg-[var(--sol-elevated)] text-[var(--sol-text-secondary)] hover:border-blue-700/50'
@@ -588,7 +634,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
               type="button"
               data-testid="sd-autoscale-btn"
               onClick={handleAutoScale}
-              className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-bold text-white shadow-md transition-all focus:outline-none focus:ring-2 focus:ring-offset-2 ${
+              className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-bold text-white shadow-md transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 ${
                 estimate.bottlenecks.length > 0
                   ? 'bg-emerald-600 shadow-emerald-600/25 hover:bg-emerald-700 focus:ring-emerald-600'
                   : 'bg-blue-700 shadow-blue-700/20 hover:bg-blue-800 focus:ring-blue-700 dark:bg-blue-600 dark:hover:bg-blue-500'
@@ -720,7 +766,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                   fontWeight="700"
                   fontFamily="JetBrains Mono, monospace"
                 >
-                  {inputs.cacheHitRatioPct}% HIT
+                  {estimate.inputs.cacheHitRatioPct}% HIT
                 </text>
 
                 {/* Direct Write Path Arc (App Fleet -> PostgreSQL Primary) */}
@@ -750,7 +796,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                   { x1: 146, x2: 186, label: `${estimate.peakCdnEgressGbps}G` },
                   { x1: 322, x2: 362, label: formatCompactNumber(estimate.peakTotalQps) },
                   { x1: 498, x2: 538, label: formatCompactNumber(estimate.peakReadQps) },
-                  { x1: 674, x2: 714, label: `${100 - inputs.cacheHitRatioPct}%` },
+                  { x1: 674, x2: 714, label: `${100 - estimate.inputs.cacheHitRatioPct}%` },
                 ].map((link, idx) => (
                   <g key={idx}>
                     <line
@@ -1004,7 +1050,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
               >
                 {estimate.requiredAppPods}{' '}
                 <span className="text-xs font-semibold text-blue-700 dark:text-blue-400">
-                  {APP_RUNTIME_SPECS[inputs.runtime].label}
+                  {APP_RUNTIME_SPECS[estimate.runtime].label}
                 </span>
               </div>
               <div className="font-code mt-0.5 text-[10px] text-[var(--sol-text-muted)]">
@@ -1090,7 +1136,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                     estimate.runtimePodComparison.go,
                   );
                   const pct = Math.max(12, Math.round((pods / maxPods) * 100));
-                  const isCurrent = inputs.runtime === rtKey;
+                  const isCurrent = estimate.runtime === rtKey;
                   return (
                     <div key={rtKey}>
                       <div className="flex justify-between font-code text-xs">
@@ -1109,12 +1155,12 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                       </div>
                       <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-[var(--sol-elevated)]">
                         <div
-                          className={`h-full rounded-full transition-all duration-300 ${
+                          className={`h-full w-full origin-left rounded-full transition-transform duration-200 ${
                             isCurrent
                               ? 'bg-blue-700 dark:bg-blue-500'
                               : 'bg-slate-400 dark:bg-slate-600'
                           }`}
-                          style={{ width: `${pct}%` }}
+                          style={{ transform: `scaleX(${(pct / 100).toFixed(3)})` }}
                         />
                       </div>
                     </div>
@@ -1132,7 +1178,7 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
                   <div
                     key={item.key}
                     title={`${item.label}: ${formatUsd(item.usd)}`}
-                    className={`${item.color} h-full transition-all duration-300`}
+                    className={`${item.color} h-full`}
                     style={{ width: `${Math.max(4, Math.round((item.usd / totalCost) * 100))}%` }}
                   />
                 ))}

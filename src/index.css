@@ -79,7 +79,7 @@ body {
   background-color: var(--sol-surface);
   border: 1px solid var(--sol-border);
   box-shadow: var(--sol-card-shadow);
-  transition: border-color 200ms var(--ease-silk), box-shadow 220ms var(--ease-silk);
+  transition: border-color 150ms var(--ease-silk);
 }
 
 .sol-elevated {
@@ -155,11 +155,11 @@ body {
 }
 
 .sol-tier-warning {
-  animation: solTierPulseAmber 1.9s ease-in-out infinite;
+  stroke-opacity: 0.96;
 }
 
 .sol-tier-overloaded {
-  animation: solTierPulseCrimson 1.35s ease-in-out infinite;
+  stroke-opacity: 1;
 }
 
 /* Custom subtle scrollbars */

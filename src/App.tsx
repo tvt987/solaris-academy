@@ -1,4 +1,4 @@
-import { Suspense, lazy, startTransition, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { CheckCircleIcon, RotateIcon, SolarisMark } from './components/Icons';
@@ -29,7 +29,21 @@ import type {
 } from './types/lms';
 
 // Single consolidated below-the-fold & secondary-tab chunk (Rule 5 TCP-Burst Cure)
-const WorkbenchDeep = lazy(() => import('./components/WorkbenchDeep'));
+type WorkbenchDeepComponent = typeof import('./components/WorkbenchDeep').default;
+let resolvedWorkbenchDeep: WorkbenchDeepComponent | null = null;
+let workbenchDeepPromise: Promise<{ default: WorkbenchDeepComponent }> | null = null;
+
+function loadWorkbenchDeep(): Promise<{ default: WorkbenchDeepComponent }> {
+  if (!workbenchDeepPromise) {
+    workbenchDeepPromise = import('./components/WorkbenchDeep').then((mod) => {
+      resolvedWorkbenchDeep = mod.default;
+      return mod;
+    });
+  }
+  return workbenchDeepPromise;
+}
+
+const WorkbenchDeep = lazy(loadWorkbenchDeep);
 
 const UI_PREFS_KEY = 'solaris_academy_ui_v2';
 const TOTAL_SOLARIS_LESSONS = 54;
@@ -99,6 +113,7 @@ export function App() {
   const [currency, setCurrency] = useState<Currency>(initialPrefs.currency);
   const [theme, setTheme] = useState<ThemeMode>(initialPrefs.theme);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('catalog');
+  const [renderedTab, setRenderedTab] = useState<WorkspaceTab>('catalog');
   const [learner, setLearner] = useState<LearnerState>(() => loadInitialLearnerState());
   const [initialVerifyQuery, setInitialVerifyQuery] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
@@ -107,45 +122,38 @@ export function App() {
 
   const activeTabRef = useRef<WorkspaceTab>(activeTab);
   const toastTimerRef = useRef<number | null>(null);
+  const scrollTimerRef = useRef<number | null>(null);
   const hasHydratedIdbRef = useRef(false);
 
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
 
-  // Wave 14/15 Anti-Lag: direct 1.4s post-T=0 prefetch + 280ms post-scroll settle mount via startTransition
+  // Wave 14/15 Anti-Lag: post-T=0 idle prefetch + pre-mount via startTransition (0 B T=0 delta, 0ms tab-click mount)
   useEffect(() => {
     if (deepMounted) return;
-    let settleTimer = 0;
     const prefetchTimer = window.setTimeout(() => {
-      void import('./components/WorkbenchDeep').catch(() => {});
-    }, 1400);
-    const onScroll = () => {
-      if (window.scrollY > 24) {
-        if (settleTimer) window.clearTimeout(settleTimer);
-        settleTimer = window.setTimeout(() => {
+      void loadWorkbenchDeep()
+        .then(() => {
           startTransition(() => setDeepMounted(true));
-        }, 280);
-      }
-    };
+        })
+        .catch(() => {});
+    }, 120);
     const onMountEvent = () => startTransition(() => setDeepMounted(true));
-    window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
     return () => {
       window.clearTimeout(prefetchTimer);
-      if (settleTimer) window.clearTimeout(settleTimer);
-      window.removeEventListener('scroll', onScroll);
       window.removeEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
     };
   }, [deepMounted]);
 
-  const notify = (message: string) => {
+  const notify = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2800);
-  };
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -153,6 +161,7 @@ export function App() {
     if (verifyParam) {
       setInitialVerifyQuery(verifyParam);
       setActiveTab('certificate');
+      setRenderedTab('certificate');
       setDeepMounted(true);
     }
   }, []);
@@ -186,24 +195,34 @@ export function App() {
     }
   }, [locale, currency, theme]);
 
-  const scrollToWorkbenchExplicit = () => {
-    startTransition(() => {
-      setDeepMounted(true);
-    });
-    window.requestAnimationFrame(() => {
+  const scheduleSmoothJumpToWorkbench = useCallback(() => {
+    if (scrollTimerRef.current !== null) {
+      window.cancelAnimationFrame(scrollTimerRef.current);
+    }
+    scrollTimerRef.current = window.requestAnimationFrame(() => {
+      scrollTimerRef.current = null;
       document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'auto' });
     });
-  };
+  }, []);
 
-  const handleSelectWorkspaceTab = (tab: WorkspaceTab) => {
+  const scrollToWorkbenchExplicit = useCallback(() => {
     startTransition(() => {
       setDeepMounted(true);
+    });
+    scheduleSmoothJumpToWorkbench();
+  }, [scheduleSmoothJumpToWorkbench]);
+
+  const handleSelectWorkspaceTab = useCallback(
+    (tab: WorkspaceTab) => {
       setActiveTab(tab);
-    });
-    window.requestAnimationFrame(() => {
-      document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'auto' });
-    });
-  };
+      startTransition(() => {
+        setDeepMounted(true);
+        setRenderedTab(tab);
+      });
+      scheduleSmoothJumpToWorkbench();
+    },
+    [scheduleSmoothJumpToWorkbench],
+  );
 
   // Global Studio Keyboard Shortcuts (Rule 12 safe: explicit keydown only)
   useEffect(() => {
@@ -231,9 +250,10 @@ export function App() {
       const mappedTab = tabHotkeys[e.key];
       if (mappedTab) {
         e.preventDefault();
+        setActiveTab(mappedTab);
         startTransition(() => {
           setDeepMounted(true);
-          setActiveTab(mappedTab);
+          setRenderedTab(mappedTab);
         });
         document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'auto' });
         return;
@@ -394,7 +414,27 @@ export function App() {
     notify(locale === 'vi' ? 'Đã khôi phục hồ sơ học tập mặc định' : 'Local progress reset to default profile');
   };
 
+  const handleToggleLocale = useCallback(() => setLocale((l) => (l === 'en' ? 'vi' : 'en')), []);
+  const handleToggleCurrency = useCallback(
+    () => setCurrency((c) => (c === 'VND' ? 'USD' : 'VND')),
+    [],
+  );
+  const handleToggleTheme = useCallback(
+    () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
+    [],
+  );
+  const handleToggleShortcuts = useCallback(() => setShortcutLegendOpen((prev) => !prev), []);
+  const handleSelectWorkbenchTabInline = useCallback((tab: WorkspaceTab) => {
+    setActiveTab(tab);
+    startTransition(() => setRenderedTab(tab));
+  }, []);
+  const handleUpdateStudentName = useCallback((name: string) => {
+    hasHydratedIdbRef.current = true;
+    setLearner((prev) => ({ ...prev, studentName: name }));
+  }, []);
+
   const isVi = locale === 'vi';
+  const ActiveWorkbench = resolvedWorkbenchDeep ?? WorkbenchDeep;
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--sol-bg)] text-[var(--sol-text)]">
@@ -407,10 +447,10 @@ export function App() {
         dueCardsCount={deckStats.dueCards}
         levelProgress={levelProgress}
         onSelectTab={handleSelectWorkspaceTab}
-        onToggleLocale={() => setLocale((l) => (l === 'en' ? 'vi' : 'en'))}
-        onToggleCurrency={() => setCurrency((c) => (c === 'VND' ? 'USD' : 'VND'))}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onToggleShortcuts={() => setShortcutLegendOpen((prev) => !prev)}
+        onToggleLocale={handleToggleLocale}
+        onToggleCurrency={handleToggleCurrency}
+        onToggleTheme={handleToggleTheme}
+        onToggleShortcuts={handleToggleShortcuts}
       />
 
       <main className="flex-1">
@@ -440,13 +480,13 @@ export function App() {
               </div>
             }
           >
-            <WorkbenchDeep
-              activeTab={activeTab}
+            <ActiveWorkbench
+              activeTab={renderedTab}
               locale={locale}
               currency={currency}
               learner={learner}
               initialVerifyQuery={initialVerifyQuery}
-              onSelectTab={(tab) => startTransition(() => setActiveTab(tab))}
+              onSelectTab={handleSelectWorkbenchTabInline}
               onToggleLesson={handleToggleLesson}
               onToggleCart={handleToggleCart}
               onSetCart={handleSetCart}
@@ -455,10 +495,7 @@ export function App() {
               onRateFlashcard={handleRateFlashcard}
               onResetDeck={handleResetDeck}
               onCompleteEnrollment={handleCompleteEnrollment}
-              onUpdateStudentName={(name) => {
-                hasHydratedIdbRef.current = true;
-                setLearner((prev) => ({ ...prev, studentName: name }));
-              }}
+              onUpdateStudentName={handleUpdateStudentName}
               onNotify={notify}
             />
           </Suspense>
@@ -488,7 +525,10 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setActiveTab(tabId);
-                        setDeepMounted(true);
+                        startTransition(() => {
+                          setRenderedTab(tabId);
+                          setDeepMounted(true);
+                        });
                       }}
                       className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
                         activeTab === tabId
