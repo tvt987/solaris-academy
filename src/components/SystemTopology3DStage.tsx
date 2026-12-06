@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ATRIUM_AST_PROBES,
   inspectAstSecurityProbe,
@@ -85,7 +85,7 @@ function scaleTierPlusTwo(
   return scaleTierBlades(step1, tierId, 1);
 }
 
-export default function SystemTopology3DStage({
+export const SystemTopology3DStage = memo(function SystemTopology3DStage({
   locale,
   learner,
   levelProgress,
@@ -95,6 +95,8 @@ export default function SystemTopology3DStage({
   onScrollToWorkbench,
 }: SystemTopology3DStageProps) {
   const [config, setConfig] = useState<NormalizedTopology3DConfig>(DEFAULT_TOPOLOGY_3D_CONFIG);
+  const [sliderRps, setSliderRps] = useState<number>(DEFAULT_TOPOLOGY_3D_CONFIG.rps);
+  const deferredConfig = useDeferredValue(config);
   const [lightingMode, setLightingMode] = useState<AtriumLightingMode>('indigo_scholar');
   const [viewMode, setViewMode] = useState<AtriumViewMode>('atrium_overview');
   const [selectedTier, setSelectedTier] = useState<TopologyTierId>('sharded_db');
@@ -113,7 +115,11 @@ export default function SystemTopology3DStage({
   const fpsSpanRef = useRef<HTMLSpanElement | null>(null);
   const controllerRef = useRef<OxfordAtriumStageController | null>(null);
 
-  const telemetry = useMemo(() => computeTopologyTelemetry(config), [config]);
+  const telemetry = useMemo(() => computeTopologyTelemetry(deferredConfig), [deferredConfig]);
+
+  useEffect(() => {
+    setSliderRps(config.rps);
+  }, [config.rps]);
 
   // Mount persistent single WebGL2 canvas once and never unmount across modes
   useEffect(() => {
@@ -527,7 +533,7 @@ export default function SystemTopology3DStage({
                 <span className="font-bold text-[var(--sol-text)]">
                   {isVi ? 'Tải Truy Cập' : 'Traffic Load'}:{' '}
                   <span className="font-code text-[#8b5e1a] dark:text-[#d4af62]">
-                    {formatCompactRps(config.rps)} RPS
+                    {formatCompactRps(sliderRps)} RPS
                   </span>
                 </span>
                 <div className="flex flex-wrap gap-1">
@@ -535,9 +541,12 @@ export default function SystemTopology3DStage({
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => setConfig((prev) => ({ ...prev, rps: preset.rps }))}
+                      onClick={() => {
+                        setSliderRps(preset.rps);
+                        startTransition(() => setConfig((prev) => ({ ...prev, rps: preset.rps })));
+                      }}
                       className={`cursor-pointer rounded border px-1.5 py-0.5 font-code text-[10px] font-bold transition ${
-                        config.rps === preset.rps
+                        sliderRps === preset.rps
                           ? 'border-[#4a2c20] bg-[#4a2c20] text-[#f5efe4]'
                           : 'border-[var(--sol-border-strong)] bg-[var(--sol-surface)] text-[var(--sol-text-secondary)]'
                       }`}
@@ -552,8 +561,12 @@ export default function SystemTopology3DStage({
                 min={RPS_MIN}
                 max={RPS_MAX}
                 step={1_000}
-                value={config.rps}
-                onChange={(e) => setConfig((prev) => ({ ...prev, rps: Number(e.target.value) }))}
+                value={sliderRps}
+                onChange={(e) => {
+                  const nextRps = Number(e.target.value);
+                  setSliderRps(nextRps);
+                  startTransition(() => setConfig((prev) => ({ ...prev, rps: nextRps })));
+                }}
                 aria-label="Incoming requests per second"
                 className="h-2 w-full cursor-pointer accent-[#4a2c20]"
               />
@@ -699,4 +712,6 @@ export default function SystemTopology3DStage({
       </div>
     </div>
   );
-}
+});
+
+export default SystemTopology3DStage;

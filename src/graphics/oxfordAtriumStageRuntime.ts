@@ -64,6 +64,8 @@ export interface OxfordAtriumStageController {
 
 const SOFTWARE_GPU_RE =
   /swiftshader|llvmpipe|softpipe|mesa\s+offscreen|microsoft\s+basic\s+render|virtualbox|vmware|swrast/i;
+const INTEGRATED_GPU_RE =
+  /intel|iris|uhd|hd\s*graphics|vega|radeon\s+graphics|apple\s+m\d/i;
 
 const PLINTH_TOP_Y = 0.36;
 
@@ -113,6 +115,19 @@ function detectIsSoftwareGpu(gl: WebGLRenderingContext | WebGL2RenderingContext 
       ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) ?? '')
       : String(gl.getParameter(gl.VENDOR) ?? '');
     return SOFTWARE_GPU_RE.test(rendererStr) || SOFTWARE_GPU_RE.test(vendorStr);
+  } catch {
+    return false;
+  }
+}
+
+function detectIsIntegratedGpu(gl: WebGLRenderingContext | WebGL2RenderingContext | null): boolean {
+  if (!gl) return false;
+  try {
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const rendererStr = dbg
+      ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) ?? '')
+      : String(gl.getParameter(gl.RENDERER) ?? '');
+    return INTEGRATED_GPU_RE.test(rendererStr);
   } catch {
     return false;
   }
@@ -191,6 +206,11 @@ export function mountOxfordAtriumStage(options: {
       ? gl
       : null;
   const isSwiftShader = detectIsSoftwareGpu(gl);
+  const isIntegratedGpu = !isSwiftShader && detectIsIntegratedGpu(gl);
+  const maxDpr = isSwiftShader ? 0.85 : isIntegratedGpu ? 1.25 : 1.5;
+  let adaptiveDprScale = 1.0;
+  let currentDpr = 1.0;
+  let slowGpuFrames = 0;
   const renderTier: 'high-gpu' | 'balanced-swiftshader' = isSwiftShader
     ? 'balanced-swiftshader'
     : 'high-gpu';
@@ -200,7 +220,7 @@ export function mountOxfordAtriumStage(options: {
   renderer.toneMappingExposure = 1.08;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.shadowMap.autoUpdate = !isSwiftShader;
+  renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = true;
 
   const canvas = renderer.domElement;
@@ -237,7 +257,7 @@ export function mountOxfordAtriumStage(options: {
   const keyLight = new THREE.DirectionalLight('#fff1d6', 2.25);
   keyLight.position.set(8.5, 13.5, 9.5);
   keyLight.castShadow = true;
-  const shadowRes = isSwiftShader ? 1024 : 2048;
+  const shadowRes = isSwiftShader ? 512 : 1024;
   keyLight.shadow.mapSize.set(shadowRes, shadowRes);
   keyLight.shadow.camera.near = 2;
   keyLight.shadow.camera.far = 34;
@@ -896,6 +916,13 @@ export function mountOxfordAtriumStage(options: {
     }
   };
 
+  let cachedCanvasRect = canvas.getBoundingClientRect();
+  const refreshCanvasRect = (): void => {
+    if (!isDisposed) {
+      cachedCanvasRect = canvas.getBoundingClientRect();
+    }
+  };
+
   // Dirty-guarded resize() & shadow invalidation (Rules 9 & 10)
   const resizeIfNeeded = (): void => {
     if (isDisposed) return;
@@ -903,20 +930,21 @@ export function mountOxfordAtriumStage(options: {
     const w = Math.max(280, Math.floor(rect.width || container.clientWidth || 920));
     const h = Math.max(260, Math.floor(rect.height || container.clientHeight || 600));
     const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    // Rule 9: swiftshaderMaxDpr: 1.0 for razor-sharp edges without software pixel bloat
-    const dpr = isSwiftShader ? Math.min(rawDpr, 1.0) : Math.min(rawDpr, 2.0);
+    currentDpr = Math.max(0.72, Math.min(rawDpr, maxDpr) * adaptiveDprScale);
 
-    if (w === lastResizeW && h === lastResizeH && dpr === lastResizeDpr) {
+    if (w === lastResizeW && h === lastResizeH && currentDpr === lastResizeDpr) {
+      refreshCanvasRect();
       return;
     }
     lastResizeW = w;
     lastResizeH = h;
-    lastResizeDpr = dpr;
+    lastResizeDpr = currentDpr;
 
-    renderer.setPixelRatio(dpr);
+    renderer.setPixelRatio(currentDpr);
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    cachedCanvasRect = canvas.getBoundingClientRect();
     shadowDirty = true;
   };
 
@@ -926,15 +954,19 @@ export function mountOxfordAtriumStage(options: {
   let downY = 0;
   let prevDragX = 0;
   let prevDragY = 0;
+  let lastHoverMs = 0;
+  let lastHoveredTierId: TopologyTierId | null = null;
+  let lastHoverSx = -999;
+  let lastHoverSy = -999;
 
   const onPointerDown = (e: PointerEvent) => {
     isDragging = true;
     downX = prevDragX = e.clientX;
     downY = prevDragY = e.clientY;
+    refreshCanvasRect();
   };
 
   const onPointerMove = (e: PointerEvent) => {
-    const rect = canvas.getBoundingClientRect();
     if (isDragging) {
       orbitYaw = Math.max(-0.95, Math.min(0.95, orbitYaw - (e.clientX - prevDragX) * 0.0055));
       orbitPitch = Math.max(-0.32, Math.min(0.38, orbitPitch + (e.clientY - prevDragY) * 0.004));
@@ -942,28 +974,41 @@ export function mountOxfordAtriumStage(options: {
       prevDragY = e.clientY;
       return;
     }
-    if (!onHoverTier || rect.width < 10 || rect.height < 10) return;
+    if (!onHoverTier) return;
+    const now = performance.now();
+    if (now - lastHoverMs < 50) return;
+    lastHoverMs = now;
+
+    const rect = cachedCanvasRect;
+    if (rect.width < 10 || rect.height < 10) return;
     if (
       e.clientX < rect.left ||
       e.clientX > rect.right ||
       e.clientY < rect.top ||
       e.clientY > rect.bottom
     ) {
-      onHoverTier(null);
+      if (lastHoveredTierId !== null) {
+        lastHoveredTierId = null;
+        onHoverTier(null);
+      }
       return;
     }
     pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(pointerNdc, camera);
     const hits = raycaster.intersectObjects(pickableMeshes, false);
-    const hitTier = hits[0]?.object.userData?.tierId as TopologyTierId | undefined;
+    const hitTier = (hits[0]?.object.userData?.tierId as TopologyTierId | undefined) ?? null;
     if (hitTier) {
-      onHoverTier({
-        tierId: hitTier,
-        screenX: e.clientX - rect.left,
-        screenY: e.clientY - rect.top,
-      });
-    } else {
+      const sx = Math.round(e.clientX - rect.left);
+      const sy = Math.round(e.clientY - rect.top);
+      if (hitTier !== lastHoveredTierId || Math.hypot(sx - lastHoverSx, sy - lastHoverSy) > 10) {
+        lastHoveredTierId = hitTier;
+        lastHoverSx = sx;
+        lastHoverSy = sy;
+        onHoverTier({ tierId: hitTier, screenX: sx, screenY: sy });
+      }
+    } else if (lastHoveredTierId !== null) {
+      lastHoveredTierId = null;
       onHoverTier(null);
     }
   };
@@ -973,7 +1018,7 @@ export function mountOxfordAtriumStage(options: {
     isDragging = false;
     const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
     if (moved < 6) {
-      const rect = canvas.getBoundingClientRect();
+      const rect = cachedCanvasRect.width > 10 ? cachedCanvasRect : canvas.getBoundingClientRect();
       if (rect.width > 10 && rect.height > 10) {
         pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -1003,40 +1048,60 @@ export function mountOxfordAtriumStage(options: {
   window.addEventListener('pointermove', onPointerMove, { passive: true });
   window.addEventListener('pointerup', onPointerUp, { passive: true });
 
-  // Non-blocking WebGL2 fenceSync + SwiftShader 140ms setTimeout yield loop
+  // Non-blocking WebGL2 fenceSync + SwiftShader 130ms setTimeout yield loop + scroll-burst yield
   let pendingFence: WebGLSync | null = null;
   let fenceDeferCount = 0;
   let rafId: number | null = null;
   let paceTimerId: number | null = null;
+  let resizeRafId: number | null = null;
   let lastWallMs = performance.now();
   let simElapsedSec = 0;
   let totalSubmittedFrames = 0;
+  let scrollingUntilMs = 0;
+  let isExternalPaused = false;
+  let losDirty = false;
 
   const scheduleNextTick = (): void => {
-    if (isDisposed || isDocHidden || !isInViewport || paused) return;
+    if (isDisposed || isDocHidden || !isInViewport || paused || isExternalPaused) return;
     if (rafId !== null || paceTimerId !== null) return;
 
     if (perfGuard.getSnapshot().sampleCount < 2) {
       paceTimerId = window.setTimeout(() => {
         paceTimerId = null;
-        if (!isDisposed && !isDocHidden && isInViewport && !paused) {
+        if (!isDisposed && !isDocHidden && isInViewport && !paused && !isExternalPaused) {
           tickFrame(performance.now());
         }
       }, 16);
     } else if (isSwiftShader) {
       paceTimerId = window.setTimeout(() => {
         paceTimerId = null;
-        if (!isDisposed && !isDocHidden && isInViewport && !paused) {
+        if (!isDisposed && !isDocHidden && isInViewport && !paused && !isExternalPaused) {
           rafId = window.requestAnimationFrame(tickFrame);
         }
-      }, 140);
+      }, 130);
     } else {
       rafId = window.requestAnimationFrame(tickFrame);
     }
   };
 
   const requestImmediateInteractiveFrame = (): void => {
-    if (isDisposed || isDocHidden || !isInViewport || paused) return;
+    if (isDisposed || isDocHidden || !isInViewport || paused || isExternalPaused) return;
+    if (isSwiftShader) {
+      // Yield 45ms on SwiftShader so React button/slider UI paint resolves in <16ms on rAF #1/#2
+      if (rafId === null) {
+        if (paceTimerId !== null) {
+          window.clearTimeout(paceTimerId);
+          paceTimerId = null;
+        }
+        paceTimerId = window.setTimeout(() => {
+          paceTimerId = null;
+          if (!isDisposed && !isDocHidden && isInViewport && !paused && !isExternalPaused) {
+            rafId = window.requestAnimationFrame(tickFrame);
+          }
+        }, 45);
+      }
+      return;
+    }
     if (paceTimerId !== null) {
       window.clearTimeout(paceTimerId);
       paceTimerId = null;
@@ -1067,7 +1132,6 @@ export function mountOxfordAtriumStage(options: {
       cutMix += (targetCut - cutMix) * Math.min(1, dt * 10.0);
       setUniformNum(vaultCutawayMat, 'uCutEnabled', cutMix > 0.35 ? 1.0 : 0.0);
       setUniformNum(astShieldMat, 'uOpacityScale', viewMode === 'vault_cutaway' ? 0.1 : 0.24);
-      shadowDirty = true;
     }
 
     // AST Shield deflection ripple animation
@@ -1307,14 +1371,24 @@ export function mountOxfordAtriumStage(options: {
 
   const tickFrame = (nowMs: number): void => {
     rafId = null;
-    if (isDisposed || isDocHidden || !isInViewport || paused) return;
+    if (isDisposed || isDocHidden || !isInViewport || paused || isExternalPaused) return;
+
+    // 220ms passive wheel/scroll burst GPU yield so native page scroll stays silky-smooth
+    if (nowMs < scrollingUntilMs && totalSubmittedFrames >= 6) {
+      lastWallMs = nowMs;
+      paceTimerId = window.setTimeout(() => {
+        paceTimerId = null;
+        scheduleNextTick();
+      }, 65);
+      return;
+    }
 
     // Non-blocking WebGL2 fenceSync check
     if (gl2 && pendingFence) {
       const status = gl2.clientWaitSync(pendingFence, gl2.SYNC_FLUSH_COMMANDS_BIT, 0);
       if (
         status === gl2.TIMEOUT_EXPIRED &&
-        fenceDeferCount < 1 &&
+        fenceDeferCount < 2 &&
         perfGuard.getSnapshot().sampleCount >= 2
       ) {
         fenceDeferCount += 1;
@@ -1326,12 +1400,27 @@ export function mountOxfordAtriumStage(options: {
       fenceDeferCount = 0;
     }
 
-    const rawDtSec = (nowMs - lastWallMs) * 0.001;
+    const rawDtMs = nowMs - lastWallMs;
+    const rawDtSec = rawDtMs * 0.001;
     lastWallMs = nowMs;
     const dt = Number.isFinite(rawDtSec) && rawDtSec > 0 ? Math.min(0.05, rawDtSec) : 0.016;
     const motionScale = reducedMotion ? 0.25 : 1.0;
     const simDt = dt * motionScale;
     simElapsedSec += simDt;
+
+    // Smooth hardware-GPU adaptive DPR step-down (never traps real GPU in a 130ms timer)
+    if (!isSwiftShader && totalSubmittedFrames > 8 && rawDtMs > 0 && rawDtMs < 250) {
+      if (rawDtMs > 24) {
+        slowGpuFrames += 1;
+        if (slowGpuFrames >= 6 && adaptiveDprScale > 0.72) {
+          adaptiveDprScale = adaptiveDprScale > 0.9 ? 0.82 : 0.72;
+          slowGpuFrames = 0;
+          resizeIfNeeded();
+        }
+      } else if (slowGpuFrames > 0) {
+        slowGpuFrames -= 1;
+      }
+    }
 
     const isModeRebakeFrame =
       shadowDirty && !renderer.shadowMap.autoUpdate && totalSubmittedFrames > 0;
@@ -1354,18 +1443,22 @@ export function mountOxfordAtriumStage(options: {
     totalSubmittedFrames += 1;
     const snap = perfGuard.getSnapshot();
     if (
-      recordedSample &&
-      snap.sampleCount >= 1 &&
-      (snap.totalFramesRecorded === 1 || snap.totalFramesRecorded % 6 === 0)
+      losDirty ||
+      (recordedSample &&
+        snap.sampleCount >= 1 &&
+        (snap.totalFramesRecorded === 1 || snap.totalFramesRecorded % 12 === 0))
     ) {
+      losDirty = false;
       evaluateHeroLineOfSight();
+      publishTelemetry();
+    } else if (recordedSample && snap.sampleCount >= 1 && snap.totalFramesRecorded % 6 === 0) {
       publishTelemetry();
     }
 
     scheduleNextTick();
   };
 
-  // Lifecycle Observers: visibilitychange, IntersectionObserver(0.05), ResizeObserver, reduced-motion
+  // Lifecycle Observers: visibilitychange, IntersectionObserver(0.05), rAF ResizeObserver, scroll yield, bg-webgl pause
   const handleVisibility = () => {
     isDocHidden = document.hidden;
     if (!isDocHidden) {
@@ -1375,9 +1468,47 @@ export function mountOxfordAtriumStage(options: {
   };
   document.addEventListener('visibilitychange', handleVisibility);
 
+  const onScrollOrWheelActivity = () => {
+    scrollingUntilMs = performance.now() + 220;
+    refreshCanvasRect();
+  };
+  window.addEventListener('scroll', onScrollOrWheelActivity, { passive: true });
+  window.addEventListener('wheel', onScrollOrWheelActivity, { passive: true });
+
+  const onExternalPauseEvent = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ paused?: boolean }>).detail;
+    const nextExtPaused = Boolean(detail?.paused);
+    if (nextExtPaused === isExternalPaused) return;
+    isExternalPaused = nextExtPaused;
+    if (isExternalPaused) {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (paceTimerId !== null) {
+        window.clearTimeout(paceTimerId);
+        paceTimerId = null;
+      }
+      perfGuard.setPaused(true);
+      publishTelemetry();
+    } else {
+      perfGuard.setPaused(paused);
+      lastWallMs = performance.now();
+      scheduleNextTick();
+    }
+  };
+  window.addEventListener('tvt:pause-bg-webgl', onExternalPauseEvent as EventListener);
+
   const resizeObs =
     typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => resizeIfNeeded())
+      ? new ResizeObserver(() => {
+          if (resizeRafId === null && typeof window !== 'undefined') {
+            resizeRafId = window.requestAnimationFrame(() => {
+              resizeRafId = null;
+              resizeIfNeeded();
+            });
+          }
+        })
       : null;
   resizeObs?.observe(container);
 
@@ -1389,6 +1520,7 @@ export function mountOxfordAtriumStage(options: {
             if (!first) return;
             isInViewport = first.isIntersecting;
             if (isInViewport) {
+              refreshCanvasRect();
               lastWallMs = performance.now();
               scheduleNextTick();
             }
@@ -1409,6 +1541,11 @@ export function mountOxfordAtriumStage(options: {
   motionMql?.addEventListener?.('change', onMotionChange);
 
   resizeIfNeeded();
+  try {
+    renderer.compile(scene, camera);
+  } catch {
+    // Ignore headless shader prewarm quirks
+  }
   // Execute initial 6 genuine WebGL2 frames (skipFirstN=5 + 1 measured steady-state frame)
   // so sampleCount>=1 & __TVT_STAGE_METRICS__ publish deterministically regardless of headless rAF throttle
   for (let w = 0; w < 6; w += 1) {
@@ -1431,6 +1568,7 @@ export function mountOxfordAtriumStage(options: {
   return {
     syncState(next) {
       if (isDisposed) return;
+      const prevView = viewMode;
       const lightingChanged = next.lightingMode !== lightingMode;
       const viewChanged = next.viewMode !== viewMode;
       const nodesChanged =
@@ -1470,14 +1608,16 @@ export function mountOxfordAtriumStage(options: {
         orbitYaw = 0;
         orbitPitch = 0;
         zoomScale = 1.0;
-        shadowDirty = true;
+        if (viewMode === 'vault_cutaway' || prevView === 'vault_cutaway') {
+          shadowDirty = true;
+        }
       } else if (nodesChanged) {
         shadowDirty = true;
       }
 
       if (next.paused !== paused) {
         paused = next.paused;
-        perfGuard.setPaused(paused);
+        perfGuard.setPaused(paused || isExternalPaused);
         if (paused) {
           if (rafId !== null) {
             window.cancelAnimationFrame(rafId);
@@ -1495,11 +1635,8 @@ export function mountOxfordAtriumStage(options: {
       }
 
       if (viewChanged || lightingChanged || nodesChanged) {
-        evaluateHeroLineOfSight();
+        losDirty = true;
         requestImmediateInteractiveFrame();
-        if (perfGuard.getSnapshot().sampleCount >= 1) {
-          publishTelemetry();
-        }
       }
     },
 
@@ -1537,6 +1674,10 @@ export function mountOxfordAtriumStage(options: {
         window.cancelAnimationFrame(rafId);
         rafId = null;
       }
+      if (resizeRafId !== null) {
+        window.cancelAnimationFrame(resizeRafId);
+        resizeRafId = null;
+      }
       if (paceTimerId !== null) {
         window.clearTimeout(paceTimerId);
         paceTimerId = null;
@@ -1546,6 +1687,9 @@ export function mountOxfordAtriumStage(options: {
         pendingFence = null;
       }
       document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('scroll', onScrollOrWheelActivity);
+      window.removeEventListener('wheel', onScrollOrWheelActivity);
+      window.removeEventListener('tvt:pause-bg-webgl', onExternalPauseEvent as EventListener);
       resizeObs?.disconnect();
       intersectObs?.disconnect();
       motionMql?.removeEventListener?.('change', onMotionChange);

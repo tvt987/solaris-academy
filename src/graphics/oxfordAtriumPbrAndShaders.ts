@@ -20,7 +20,7 @@ export interface OxfordAtriumMaterials {
   readonly indigoSlateMat: THREE.MeshStandardMaterial;
   readonly opticalBusDeckMat: THREE.MeshStandardMaterial;
   readonly parchmentScaleMat: THREE.MeshStandardMaterial;
-  readonly edgeGlassPrismMat: THREE.MeshPhysicalMaterial;
+  readonly edgeGlassPrismMat: THREE.MeshStandardMaterial;
   readonly emeraldCacheMat: THREE.MeshStandardMaterial;
   dispose(): void;
 }
@@ -188,7 +188,7 @@ export function normalizeBoxUv(geometry: THREE.BufferGeometry, texelScale = 0.45
 // ============================================================================
 
 export function createOxfordAtriumMaterials(): OxfordAtriumMaterials {
-  const size = 256;
+  const size = 128;
 
   // 1. Warm Oxford Library Mahogany (#4A2C20 -> #5E3929) [3 maps]
   const mahAlbedo = makeRgba(size);
@@ -484,15 +484,14 @@ export function createOxfordAtriumMaterials(): OxfordAtriumMaterials {
     metalness: 0.05,
   });
 
-  const edgeGlassPrismMat = new THREE.MeshPhysicalMaterial({
+  const edgeGlassPrismMat = new THREE.MeshStandardMaterial({
     color: new THREE.Color('#dbeafe'),
     emissive: new THREE.Color('#0284c7'),
     emissiveIntensity: 0.22,
     roughness: 0.12,
-    metalness: 0.15,
+    metalness: 0.18,
     transparent: true,
     opacity: 0.86,
-    reflectivity: 0.92,
   });
 
   const emeraldCacheMat = new THREE.MeshStandardMaterial({

@@ -113,16 +113,13 @@ export function App() {
     activeTabRef.current = activeTab;
   }, [activeTab]);
 
-  // Wave 14 Anti-Lag: idle prefetch AFTER T=0 paint + 280ms post-scroll settle mount via startTransition
+  // Wave 14/15 Anti-Lag: direct 1.4s post-T=0 prefetch + 280ms post-scroll settle mount via startTransition
   useEffect(() => {
     if (deepMounted) return;
     let settleTimer = 0;
     const prefetchTimer = window.setTimeout(() => {
-      const ric = (window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number }).requestIdleCallback;
-      const run = () => { void import('./components/WorkbenchDeep').catch(() => {}); };
-      if (ric) ric(run, { timeout: 2400 });
-      else run();
-    }, 1800);
+      void import('./components/WorkbenchDeep').catch(() => {});
+    }, 1400);
     const onScroll = () => {
       if (window.scrollY > 24) {
         if (settleTimer) window.clearTimeout(settleTimer);
@@ -190,14 +187,22 @@ export function App() {
   }, [locale, currency, theme]);
 
   const scrollToWorkbenchExplicit = () => {
-    setDeepMounted(true);
-    document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'smooth' });
+    startTransition(() => {
+      setDeepMounted(true);
+    });
+    window.requestAnimationFrame(() => {
+      document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'auto' });
+    });
   };
 
   const handleSelectWorkspaceTab = (tab: WorkspaceTab) => {
-    setDeepMounted(true);
-    setActiveTab(tab);
-    document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'smooth' });
+    startTransition(() => {
+      setDeepMounted(true);
+      setActiveTab(tab);
+    });
+    window.requestAnimationFrame(() => {
+      document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'auto' });
+    });
   };
 
   // Global Studio Keyboard Shortcuts (Rule 12 safe: explicit keydown only)
@@ -226,9 +231,11 @@ export function App() {
       const mappedTab = tabHotkeys[e.key];
       if (mappedTab) {
         e.preventDefault();
-        setDeepMounted(true);
-        setActiveTab(mappedTab);
-        document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'smooth' });
+        startTransition(() => {
+          setDeepMounted(true);
+          setActiveTab(mappedTab);
+        });
+        document.getElementById('workbench-deep-section')?.scrollIntoView({ behavior: 'auto' });
         return;
       }
       if (e.code === 'Space' || e.key === ' ') {
@@ -439,7 +446,7 @@ export function App() {
               currency={currency}
               learner={learner}
               initialVerifyQuery={initialVerifyQuery}
-              onSelectTab={(tab) => setActiveTab(tab)}
+              onSelectTab={(tab) => startTransition(() => setActiveTab(tab))}
               onToggleLesson={handleToggleLesson}
               onToggleCart={handleToggleCart}
               onSetCart={handleSetCart}
@@ -456,7 +463,7 @@ export function App() {
             />
           </Suspense>
         ) : (
-          <div id="workbench-deep-section" className="min-h-[960px] border-t border-[var(--sol-border)]">
+          <div id="workbench-deep-section" className="min-h-[1020px] border-t border-[var(--sol-border)]">
             <div className="no-print border-b border-[var(--sol-border)] bg-[var(--sol-elevated)]">
               <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-2.5 sm:px-6">
                 <span className="font-code text-[11px] font-bold tracking-wider text-[#4a2c20] dark:text-[#d4af62]">

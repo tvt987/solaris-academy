@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, startTransition, useDeferredValue, useMemo, useState } from 'react';
 import type { Locale } from '../types/lms';
 import { tCopy } from '../data/i18n';
 import {
@@ -90,18 +90,23 @@ function BlueprintIcon({ id, className = 'h-4 w-4' }: { id: BlueprintId; classNa
   return <NetworkScaleIcon className={className} />;
 }
 
-export function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapacityLabProps) {
+export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapacityLabProps) {
   const copy = tCopy(locale);
   const sd = copy.systemDesign;
 
   const initialBlueprint = SYSTEM_DESIGN_BLUEPRINTS[0]!;
   const [inputs, setInputs] = useState<CapacityInputs>({ ...initialBlueprint.defaultInputs });
   const [fleet, setFleet] = useState<ProvisionedFleet>({ ...initialBlueprint.baselineFleet });
+  const deferredInputs = useDeferredValue(inputs);
+  const deferredFleet = useDeferredValue(fleet);
   const [selectedTierId, setSelectedTierId] = useState<TierId>('database');
   const [autoScaleSummary, setAutoScaleSummary] = useState<string | null>(null);
 
   const activeBlueprint = useMemo(() => getBlueprint(inputs.blueprintId), [inputs.blueprintId]);
-  const estimate = useMemo(() => computeCapacityEstimate(inputs, fleet), [inputs, fleet]);
+  const estimate = useMemo(
+    () => computeCapacityEstimate(deferredInputs, deferredFleet),
+    [deferredInputs, deferredFleet],
+  );
 
   const selectedTier: TierHealth = useMemo(
     () => estimate.tiers.find((t) => t.id === selectedTierId) ?? estimate.tiers[4]!,
@@ -112,10 +117,12 @@ export function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapaci
 
   const handleSelectBlueprint = (id: BlueprintId) => {
     const bp = getBlueprint(id);
-    setInputs({ ...bp.defaultInputs });
-    setFleet({ ...bp.baselineFleet });
-    setAutoScaleSummary(null);
-    setSelectedTierId('database');
+    startTransition(() => {
+      setInputs({ ...bp.defaultInputs });
+      setFleet({ ...bp.baselineFleet });
+      setAutoScaleSummary(null);
+      setSelectedTierId('database');
+    });
   };
 
   const updateInput = <K extends keyof CapacityInputs>(key: K, value: CapacityInputs[K]) => {
@@ -182,38 +189,41 @@ export function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapaci
         ? sd.statusWarning
         : sd.statusHealthy;
 
-  const costEntries = [
-    {
-      key: 'cdn',
-      label: 'CDN Edge',
-      usd: estimate.costBreakdown.cdnUsd,
-      color: 'bg-sky-600 dark:bg-sky-500',
-    },
-    {
-      key: 'gw',
-      label: 'API GW',
-      usd: estimate.costBreakdown.apiGwUsd,
-      color: 'bg-indigo-600 dark:bg-indigo-500',
-    },
-    {
-      key: 'app',
-      label: APP_RUNTIME_SPECS[inputs.runtime].label,
-      usd: estimate.costBreakdown.appFleetUsd,
-      color: 'bg-blue-700 dark:bg-blue-500',
-    },
-    {
-      key: 'redis',
-      label: 'Redis',
-      usd: estimate.costBreakdown.redisUsd,
-      color: 'bg-amber-600 dark:bg-amber-500',
-    },
-    {
-      key: 'db',
-      label: 'PostgreSQL',
-      usd: estimate.costBreakdown.databaseUsd,
-      color: 'bg-emerald-600 dark:bg-emerald-500',
-    },
-  ];
+  const costEntries = useMemo(
+    () => [
+      {
+        key: 'cdn',
+        label: 'CDN Edge',
+        usd: estimate.costBreakdown.cdnUsd,
+        color: 'bg-sky-600 dark:bg-sky-500',
+      },
+      {
+        key: 'gw',
+        label: 'API GW',
+        usd: estimate.costBreakdown.apiGwUsd,
+        color: 'bg-indigo-600 dark:bg-indigo-500',
+      },
+      {
+        key: 'app',
+        label: APP_RUNTIME_SPECS[deferredInputs.runtime].label,
+        usd: estimate.costBreakdown.appFleetUsd,
+        color: 'bg-blue-700 dark:bg-blue-500',
+      },
+      {
+        key: 'redis',
+        label: 'Redis',
+        usd: estimate.costBreakdown.redisUsd,
+        color: 'bg-amber-600 dark:bg-amber-500',
+      },
+      {
+        key: 'db',
+        label: 'PostgreSQL',
+        usd: estimate.costBreakdown.databaseUsd,
+        color: 'bg-emerald-600 dark:bg-emerald-500',
+      },
+    ],
+    [estimate.costBreakdown, deferredInputs.runtime],
+  );
 
   const totalCost = Math.max(1, estimate.costBreakdown.totalMonthlyUsd);
 
@@ -617,9 +627,11 @@ export function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapaci
           </div>
         </div>
 
-        {/* RIGHT COLUMN: Interactive Live SVG Bottleneck Diagram + KPI Grid */}
-        <div className="flex flex-col gap-5 xl:col-span-7">
-          {/* Interactive SVG Live Architecture Bottleneck Diagram */}
+        {/* RIGHT COLUMN: Interactive Live SVG Bottleneck Diagram + KPI Grid (memoized off urgent slider lane) */}
+        {useMemo(
+          () => (
+            <div className="flex flex-col gap-5 xl:col-span-7">
+              {/* Interactive SVG Live Architecture Bottleneck Diagram */}
           <div className="sol-card rounded-2xl p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1139,9 +1151,15 @@ export function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapaci
             </div>
           </div>
         </div>
+          ),
+          // eslint-disable-next-line react-hooks/exhaustive-deps
+          [estimate, selectedTier, selectedTierId, costEntries, totalCost, locale],
+        )}
       </div>
 
       {/* Bottom Academic Back-of-the-Envelope Derivation Worksheet + Staff Architect Notes */}
+      {useMemo(
+        () => (
       <div className="mt-6 grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="sol-card rounded-2xl p-5 lg:col-span-8">
           <div className="font-code text-[11px] font-bold tracking-wider text-[var(--sol-text-muted)]">
@@ -1202,8 +1220,12 @@ export function SystemDesignCapacityLab({ locale, onNotify }: SystemDesignCapaci
           </div>
         </div>
       </div>
+        ),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [estimate.worksheetSteps, activeBlueprint, locale],
+      )}
     </section>
   );
-}
+});
 
 export default SystemDesignCapacityLab;
