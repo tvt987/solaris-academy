@@ -45,6 +45,22 @@ function loadWorkbenchDeep(): Promise<{ default: WorkbenchDeepComponent }> {
 
 const WorkbenchDeep = lazy(loadWorkbenchDeep);
 
+type ProjectDocsDrawerComponent = typeof import('./components/ProjectDocsDrawer').default;
+let resolvedProjectDocsDrawer: ProjectDocsDrawerComponent | null = null;
+let projectDocsDrawerPromise: Promise<{ default: ProjectDocsDrawerComponent }> | null = null;
+
+function loadProjectDocsDrawer(): Promise<{ default: ProjectDocsDrawerComponent }> {
+  if (!projectDocsDrawerPromise) {
+    projectDocsDrawerPromise = import('./components/ProjectDocsDrawer').then((mod) => {
+      resolvedProjectDocsDrawer = mod.default;
+      return mod;
+    });
+  }
+  return projectDocsDrawerPromise;
+}
+
+const ProjectDocsDrawer = lazy(loadProjectDocsDrawer);
+
 const UI_PREFS_KEY = 'solaris_academy_ui_v2';
 const TOTAL_SOLARIS_LESSONS = 54;
 const FLASHCARD_IDS = [
@@ -118,9 +134,11 @@ export function App() {
   const [initialVerifyQuery, setInitialVerifyQuery] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
   const [shortcutLegendOpen, setShortcutLegendOpen] = useState<boolean>(false);
+  const [docsOpen, setDocsOpen] = useState<boolean>(false);
   const [deepMounted, setDeepMounted] = useState<boolean>(false);
 
   const activeTabRef = useRef<WorkspaceTab>(activeTab);
+  const docsOpenRef = useRef<boolean>(docsOpen);
   const toastTimerRef = useRef<number | null>(null);
   const scrollTimerRef = useRef<number | null>(null);
   const hasHydratedIdbRef = useRef(false);
@@ -128,6 +146,10 @@ export function App() {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  useEffect(() => {
+    docsOpenRef.current = docsOpen;
+  }, [docsOpen]);
 
   // Wave 14/15 Anti-Lag: post-T=0 idle prefetch + pre-mount via startTransition (0 B T=0 delta, 0ms tab-click mount)
   useEffect(() => {
@@ -139,10 +161,14 @@ export function App() {
         })
         .catch(() => {});
     }, 120);
+    const docsPrefetchTimer = window.setTimeout(() => {
+      void loadProjectDocsDrawer().catch(() => {});
+    }, 260);
     const onMountEvent = () => startTransition(() => setDeepMounted(true));
     window.addEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
     return () => {
       window.clearTimeout(prefetchTimer);
+      window.clearTimeout(docsPrefetchTimer);
       window.removeEventListener(STUDIO_EVENTS.mountWorkbench, onMountEvent);
     };
   }, [deepMounted]);
@@ -236,6 +262,10 @@ export function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShortcutLegendOpen((open) => (open ? false : open));
+        setDocsOpen((open) => (open ? false : open));
+        return;
+      }
+      if (docsOpenRef.current) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -424,6 +454,18 @@ export function App() {
     [],
   );
   const handleToggleShortcuts = useCallback(() => setShortcutLegendOpen((prev) => !prev), []);
+  const handleOpenDocs = useCallback(() => {
+    setShortcutLegendOpen(false);
+    window.dispatchEvent(new CustomEvent('tvt:pause-bg-webgl', { detail: { paused: true } }));
+    setDocsOpen(true);
+  }, []);
+  const handleCloseDocs = useCallback(() => {
+    setDocsOpen(false);
+    window.dispatchEvent(new CustomEvent('tvt:pause-bg-webgl', { detail: { paused: false } }));
+  }, []);
+  const handlePrefetchDocs = useCallback(() => {
+    void loadProjectDocsDrawer();
+  }, []);
   const handleSelectWorkbenchTabInline = useCallback((tab: WorkspaceTab) => {
     setActiveTab(tab);
     startTransition(() => setRenderedTab(tab));
@@ -435,6 +477,7 @@ export function App() {
 
   const isVi = locale === 'vi';
   const ActiveWorkbench = resolvedWorkbenchDeep ?? WorkbenchDeep;
+  const ActiveDocsDrawer = resolvedProjectDocsDrawer ?? ProjectDocsDrawer;
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--sol-bg)] text-[var(--sol-text)]">
@@ -451,6 +494,8 @@ export function App() {
         onToggleCurrency={handleToggleCurrency}
         onToggleTheme={handleToggleTheme}
         onToggleShortcuts={handleToggleShortcuts}
+        onOpenDocs={handleOpenDocs}
+        onPrefetchDocs={handlePrefetchDocs}
       />
 
       <main className="flex-1">
@@ -586,6 +631,16 @@ export function App() {
         locale={locale}
         onClose={() => setShortcutLegendOpen(false)}
       />
+
+      {docsOpen && (
+        <Suspense fallback={null}>
+          <ActiveDocsDrawer
+            open={docsOpen}
+            locale={locale}
+            onClose={handleCloseDocs}
+          />
+        </Suspense>
+      )}
 
       {/* Toast Notification (Rule 11 solid architectural fill) */}
       {toast && (

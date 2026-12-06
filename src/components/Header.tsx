@@ -28,6 +28,8 @@ export interface HeaderProps {
   onToggleCurrency: () => void;
   onToggleTheme: () => void;
   onToggleShortcuts?: () => void;
+  onOpenDocs?: () => void;
+  onPrefetchDocs?: () => void;
 }
 
 export const Header = memo(function Header({
@@ -43,6 +45,8 @@ export const Header = memo(function Header({
   onToggleCurrency,
   onToggleTheme,
   onToggleShortcuts,
+  onOpenDocs,
+  onPrefetchDocs,
 }: HeaderProps) {
   const isVi = locale === 'vi';
 
@@ -154,19 +158,35 @@ export const Header = memo(function Header({
         </nav>
 
         {/* Right Controls */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           <div className="hidden items-center gap-1 rounded-md border border-[var(--sol-border)] bg-[var(--sol-elevated)] px-2 py-1 font-code text-[10.5px] font-bold text-[var(--sol-text-secondary)] xl:flex">
             <BoltIcon className="h-3.5 w-3.5 text-[#b48a3e]" />
             <span>LV.{levelProgress.level}</span>
             <span className="text-emerald-700 dark:text-emerald-400">{levelProgress.currentXp} XP</span>
           </div>
 
+          {onOpenDocs && (
+            <button
+              type="button"
+              data-testid="project-docs-launcher"
+              onClick={onOpenDocs}
+              onMouseEnter={onPrefetchDocs}
+              onFocus={onPrefetchDocs}
+              aria-label={isVi ? 'Mở Tài Liệu Dự Án & Kiến Trúc' : 'Open Project Docs & Architecture'}
+              className="inline-flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border border-[#b48a3e]/75 bg-[#4a2c20] px-1.5 font-code text-[10px] font-bold text-[#f5efe4] shadow-xs transition hover:border-[#d4af62] hover:bg-[#5c3828] sm:px-2 sm:text-[10.5px]"
+            >
+              <BookIcon className="h-3.5 w-3.5 shrink-0 text-[#d4af62]" />
+              <span className="hidden xl:inline">{isVi ? 'Tài Liệu' : 'Docs & Tech'}</span>
+              <span className="xl:hidden">{isVi ? 'Tài liệu' : 'Docs'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleLocale}
             aria-label="Switch language"
             data-testid="toggle-locale"
-            className="cursor-pointer rounded-md border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-2 py-1 font-code text-[10.5px] font-bold text-[var(--sol-text)] transition hover:border-[#b48a3e]"
+            className="cursor-pointer rounded-md border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-1.5 py-1 font-code text-[10px] font-bold text-[var(--sol-text)] transition hover:border-[#b48a3e] sm:px-2 sm:text-[10.5px]"
           >
             {locale === 'en' ? 'EN / VI' : 'VI / EN'}
           </button>
@@ -176,7 +196,7 @@ export const Header = memo(function Header({
             onClick={onToggleCurrency}
             aria-label="Switch currency"
             data-testid="toggle-currency"
-            className="cursor-pointer rounded-md border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-2 py-1 font-code text-[10.5px] font-bold text-[var(--sol-text)] transition hover:border-emerald-700"
+            className="cursor-pointer rounded-md border border-[var(--sol-border-strong)] bg-[var(--sol-surface)] px-1.5 py-1 font-code text-[10px] font-bold text-[var(--sol-text)] transition hover:border-emerald-700 sm:px-2 sm:text-[10.5px]"
           >
             {currency === 'VND' ? 'VNĐ' : 'USD'}
           </button>
