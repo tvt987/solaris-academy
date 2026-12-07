@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { startTransition, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { Course, FlashcardItem, Locale, Sm2CardState, Sm2Rating } from '../types/lms';
 import { tCopy } from '../data/i18n';
 import {
@@ -43,30 +43,36 @@ export function FlashcardTrainer({
     }
   }, [initialCourseFilter]);
 
+  const deferredCourseFilter = useDeferredValue(courseFilter);
+  const deferredSm2States = useDeferredValue(sm2States);
+
   const courseMap = useMemo(() => new Map(courses.map((c) => [c.id, c])), [courses]);
 
   const filteredCards = useMemo(
-    () => (courseFilter === 'all' ? cards : cards.filter((c) => c.courseId === courseFilter)),
-    [cards, courseFilter],
+    () =>
+      deferredCourseFilter === 'all'
+        ? cards
+        : cards.filter((c) => c.courseId === deferredCourseFilter),
+    [cards, deferredCourseFilter],
   );
 
   const stats = useMemo(
     () =>
       computeDeckRetentionStats(
         filteredCards.map((c) => c.id),
-        sm2States,
+        deferredSm2States,
         nowTs,
       ),
-    [filteredCards, sm2States, nowTs],
+    [filteredCards, deferredSm2States, nowTs],
   );
 
   const dueCards = useMemo(
     () =>
       filteredCards.filter((card) => {
-        const st = sm2States[card.id];
+        const st = deferredSm2States[card.id];
         return !st || st.reviewsCount === 0 || isCardDue(st, nowTs);
       }),
-    [filteredCards, sm2States, nowTs],
+    [filteredCards, deferredSm2States, nowTs],
   );
 
   const activeCard: FlashcardItem | null = useMemo(() => {
@@ -79,8 +85,8 @@ export function FlashcardTrainer({
 
   const activeCardState: Sm2CardState | null = useMemo(() => {
     if (!activeCard) return null;
-    return sm2States[activeCard.id] ?? createInitialSm2State(activeCard.id, nowTs);
-  }, [activeCard, sm2States, nowTs]);
+    return deferredSm2States[activeCard.id] ?? createInitialSm2State(activeCard.id, nowTs);
+  }, [activeCard, deferredSm2States, nowTs]);
 
   const intervalPreview = useMemo(
     () => (activeCardState ? previewSm2Intervals(activeCardState, nowTs) : null),
@@ -101,10 +107,12 @@ export function FlashcardTrainer({
 
   const handleRate = (rating: Sm2Rating) => {
     if (!activeCard) return;
-    onRateCard(activeCard.id, rating);
     setIsFlipped(false);
-    setReviewAheadCardId(null);
-    setNowTs(Date.now());
+    startTransition(() => {
+      onRateCard(activeCard.id, rating);
+      setReviewAheadCardId(null);
+      setNowTs(Date.now());
+    });
   };
 
   const handleReviewAhead = () => {
@@ -175,9 +183,11 @@ export function FlashcardTrainer({
             key={c.id}
             type="button"
             onClick={() => {
-              setCourseFilter(c.id);
-              setIsFlipped(false);
-              setReviewAheadCardId(null);
+              startTransition(() => {
+                setCourseFilter(c.id);
+                setIsFlipped(false);
+                setReviewAheadCardId(null);
+              });
             }}
             className={`rounded-full px-3.5 py-1.5 font-code text-xs font-semibold transition-all ${
               courseFilter === c.id

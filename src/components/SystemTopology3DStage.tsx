@@ -6,6 +6,16 @@ import {
   type AtriumAstProbePreset,
 } from '../engines/astPolicyEngine';
 import {
+  createAtriumAudioFoley,
+  type AtriumAudioFoleyController,
+} from '../engines/atriumAudioFoley';
+import {
+  ATRIUM_TOUR_STOPS,
+  createInitialTourState,
+  getAtriumTourStop,
+  type AtriumGuidedTourState,
+} from '../engines/atriumGuidedTour';
+import {
   CAMPUS_PHASE_LIST,
   createInitialCampusDirectorState,
   getCampusPhaseSpec,
@@ -21,7 +31,7 @@ import {
   DEFAULT_TOPOLOGY_3D_CONFIG,
   RPS_MAX,
   RPS_MIN,
-   TRAFFIC_PRESETS,
+  TRAFFIC_PRESETS,
   computeAutoScaleConfig,
   computeTopologyTelemetry,
   formatCompactRps,
@@ -31,21 +41,23 @@ import {
   type TopologyTierId,
 } from '../engines/systemTopology3dEngine';
 import type { AtriumLightingMode } from '../graphics/oxfordAtriumPbrAndShaders';
-import {
-  mountOxfordAtriumStage,
-  type AtriumHoverReadout,
-  type AtriumViewMode,
-  type OxfordAtriumStageController,
+import type {
+  AtriumHoverReadout,
+  AtriumViewMode,
+  OxfordAtriumStageController,
 } from '../graphics/oxfordAtriumStageRuntime';
 import type { LearnerState, Locale, WorkspaceTab } from '../types/lms';
 import {
   AwardIcon,
   BoltIcon,
+  CompassTourIcon,
   LayersIcon,
   NetworkScaleIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
   TerminalIcon,
+  VolumeOffIcon,
+  VolumeOnIcon,
 } from './Icons';
 
 export interface SystemTopology3DStageProps {
@@ -115,6 +127,8 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
   const [directorState, setDirectorState] = useState<CampusDirectorState>(() =>
     createInitialCampusDirectorState('lecture_brief', true),
   );
+  const [tourState, setTourState] = useState<AtriumGuidedTourState>(() => createInitialTourState());
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
 
   const initialProbe = ATRIUM_AST_PROBES[0]!;
   const [activeProbe, setActiveProbe] = useState<AtriumAstProbePreset>(initialProbe);
@@ -127,67 +141,151 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const fpsSpanRef = useRef<HTMLSpanElement | null>(null);
   const controllerRef = useRef<OxfordAtriumStageController | null>(null);
+  const audioFoleyRef = useRef<AtriumAudioFoleyController | null>(null);
   const rpsScrubTimerRef = useRef<number | null>(null);
+  const pendingTourStartRef = useRef<number | null>(null);
+  const prevPhaseRef = useRef<CampusActivityPhaseId>(directorState.phase);
+  const prevTourStopRef = useRef<number>(-1);
 
   const telemetry = useMemo(() => computeTopologyTelemetry(deferredConfig), [deferredConfig]);
+
+  const latestSyncRef = useRef({
+    telemetry,
+    lightingMode,
+    viewMode,
+    selectedTier,
+    paused: simPaused,
+    shieldAlertActive,
+    activityPhase: directorState.phase,
+  });
+  latestSyncRef.current = {
+    telemetry,
+    lightingMode,
+    viewMode,
+    selectedTier,
+    paused: simPaused,
+    shieldAlertActive,
+    activityPhase: directorState.phase,
+  };
 
   useEffect(() => {
     setSliderRps(config.rps);
   }, [config.rps]);
 
-  // Mount persistent single WebGL2 canvas once and never unmount across modes
+  // Opt-in Procedural Web Audio Oxford Atrium Foley (0 AudioContext created until user clicks Sound: ON)
+  useEffect(() => {
+    const foley = createAtriumAudioFoley();
+    audioFoleyRef.current = foley;
+    return () => {
+      foley.dispose();
+      audioFoleyRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    audioFoleyRef.current?.setExternalPaused(simPaused);
+  }, [simPaused]);
+
+  // Mount persistent single WebGL2 canvas via lazy dynamic import (keeps Three.js out of T=0 eager bundle!)
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    const ctrl = mountOxfordAtriumStage({
-      container,
-      initialTelemetry: telemetry,
-      onPickTier: (tierId) => {
-        setSelectedTier(tierId);
-        setConfig((prev) => scaleTierPlusTwo(prev, tierId));
-      },
-      onHoverTier: (hover) => {
-        setHoverInfo(hover);
-      },
-    });
-
-    controllerRef.current = ctrl;
-    if (ctrl && fpsSpanRef.current) {
-      ctrl.bindFpsElement(fpsSpanRef.current);
-    }
+    let cancelled = false;
 
     const onToggleSim = () => setSimPaused((p) => !p);
     const onResetCam = () => {
-      setViewMode('atrium_overview');
-      ctrl?.resetCamera();
+      startTransition(() => setViewMode('atrium_overview'));
+      controllerRef.current?.resetCamera();
     };
     window.addEventListener(STUDIO_EVENTS.toggleSim, onToggleSim);
     window.addEventListener(STUDIO_EVENTS.resetCamera, onResetCam);
 
+    void import('../graphics/oxfordAtriumStageRuntime')
+      .then((runtimeMod) => {
+        if (cancelled) return;
+        const ctrl = runtimeMod.mountOxfordAtriumStage({
+          container,
+          initialTelemetry: latestSyncRef.current.telemetry,
+          onPickTier: (tierId) => {
+            audioFoleyRef.current?.triggerPageSweep();
+            startTransition(() => {
+              setSelectedTier(tierId);
+              setConfig((prev) => scaleTierPlusTwo(prev, tierId));
+            });
+          },
+          onHoverTier: (hover) => {
+            setHoverInfo(hover);
+          },
+          onTourStateChange: (nextTour) => {
+            startTransition(() => {
+              setTourState(nextTour);
+              if (nextTour.active) {
+                const stopSpec = getAtriumTourStop(nextTour.stopIndex);
+                if (prevTourStopRef.current !== nextTour.stopIndex) {
+                  prevTourStopRef.current = nextTour.stopIndex;
+                  audioFoleyRef.current?.triggerTourStop(nextTour.stopIndex);
+                  setDirectorState((prev) =>
+                    selectCampusPhase(prev, stopSpec.suggestedPhase, { disableAutoCycle: true }),
+                  );
+                }
+              } else {
+                prevTourStopRef.current = -1;
+              }
+            });
+          },
+        });
+
+        controllerRef.current = ctrl;
+        if (ctrl) {
+          if (fpsSpanRef.current) {
+            ctrl.bindFpsElement(fpsSpanRef.current);
+          }
+          ctrl.syncState(latestSyncRef.current);
+          if (pendingTourStartRef.current !== null) {
+            const idx = pendingTourStartRef.current;
+            pendingTourStartRef.current = null;
+            ctrl.startGuidedTour(idx);
+          }
+        }
+      })
+      .catch(() => {
+        // Ignore dynamic import failure in non-WebGL test environments
+      });
+
     return () => {
+      cancelled = true;
       if (rpsScrubTimerRef.current !== null) {
         window.clearTimeout(rpsScrubTimerRef.current);
       }
       window.removeEventListener(STUDIO_EVENTS.toggleSim, onToggleSim);
       window.removeEventListener(STUDIO_EVENTS.resetCamera, onResetCam);
-      ctrl?.dispose();
+      controllerRef.current?.dispose();
       controllerRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Auto-cycle Living Lecture phases cleanly with a single timer (zero periodic re-renders)
   useEffect(() => {
-    if (!directorState.autoCycle || simPaused) return;
+    if (!directorState.autoCycle || simPaused || tourState.active) return;
     const durationSec = getCampusPhaseSpec(directorState.phase).durationSec;
     const timerId = window.setTimeout(() => {
-      setDirectorState((prev) => stepCampusDirector(prev, durationSec));
+      startTransition(() => {
+        setDirectorState((prev) => stepCampusDirector(prev, durationSec));
+      });
     }, Math.round(durationSec * 1000));
     return () => {
       window.clearTimeout(timerId);
     };
-  }, [directorState.autoCycle, directorState.phase, simPaused]);
+  }, [directorState.autoCycle, directorState.phase, simPaused, tourState.active]);
+
+  // Play collegiate bell harmonic chord when phase transitions (no-op unless user opted in to audio)
+  useEffect(() => {
+    if (prevPhaseRef.current !== directorState.phase) {
+      prevPhaseRef.current = directorState.phase;
+      audioFoleyRef.current?.triggerPhaseChime(directorState.phase);
+    }
+  }, [directorState.phase]);
 
   // Sync discrete React state mutations to the persistent 3D Atrium stage (zero rAF setState)
   useEffect(() => {
@@ -210,57 +308,107 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
     directorState.phase,
   ]);
 
+  const handleToggleGuidedTour = () => {
+    if (tourState.active) {
+      controllerRef.current?.stopGuidedTour('user_stop');
+      startTransition(() => {
+        setTourState((prev) => ({ ...prev, active: false, lastCancelReason: 'user_stop' }));
+      });
+      return;
+    }
+    if (simPaused) {
+      setSimPaused(false);
+    }
+    const ctrl = controllerRef.current;
+    if (ctrl) {
+      ctrl.startGuidedTour(0);
+    } else {
+      pendingTourStartRef.current = 0;
+    }
+  };
+
+  const handleJumpToTourStop = (stopIndex: number) => {
+    if (simPaused) {
+      setSimPaused(false);
+    }
+    controllerRef.current?.jumpToTourStop(stopIndex);
+  };
+
+  const handleToggleAudioFoley = () => {
+    const foley = audioFoleyRef.current;
+    if (!foley) return;
+    const nextOn = foley.toggle();
+    setAudioEnabled(nextOn);
+  };
+
   const handleSelectCampusPhase = (phaseId: CampusActivityPhaseId) => {
-    setDirectorState((prev) => selectCampusPhase(prev, phaseId, { disableAutoCycle: true }));
+    startTransition(() => {
+      setDirectorState((prev) => selectCampusPhase(prev, phaseId, { disableAutoCycle: true }));
+    });
   };
 
   const handleToggleCampusAutoCycle = () => {
-    setDirectorState((prev) => toggleCampusAutoCycle(prev));
+    startTransition(() => {
+      setDirectorState((prev) => toggleCampusAutoCycle(prev));
+    });
   };
 
   const handleFireAstProbe = (preset: AtriumAstProbePreset, idx: number) => {
     const res = inspectAstSecurityProbe(preset.snippet, preset.runtime);
-    setActiveProbe(preset);
-    setProbeResult(res);
-    setBlockedCount((c) => c + 1);
-    setShieldAlertActive(true);
+    audioFoleyRef.current?.triggerShieldDeflect();
+    startTransition(() => {
+      setActiveProbe(preset);
+      setProbeResult(res);
+      setBlockedCount((c) => c + 1);
+      setShieldAlertActive(true);
+    });
     controllerRef.current?.fireAstProbeRipple(idx);
   };
 
   const handleRunSurgeAndShieldSimulator = () => {
     const subclassesPreset = ATRIUM_AST_PROBES[1] ?? ATRIUM_AST_PROBES[0]!;
     const res = inspectAstSecurityProbe(subclassesPreset.snippet, subclassesPreset.runtime);
-    setConfig((prev) => ({
-      ...prev,
-      rps: 100_000,
-      redisEnabled: false,
-      chaosMode: 'cache_stampede',
-    }));
-    setViewMode('shield_surge');
-    setActiveProbe(subclassesPreset);
-    setProbeResult(res);
-    setBlockedCount((c) => c + 1);
-    setShieldAlertActive(true);
+    audioFoleyRef.current?.triggerShieldDeflect();
+    startTransition(() => {
+      setConfig((prev) => ({
+        ...prev,
+        rps: 100_000,
+        redisEnabled: false,
+        chaosMode: 'cache_stampede',
+      }));
+      setViewMode('shield_surge');
+      setActiveProbe(subclassesPreset);
+      setProbeResult(res);
+      setBlockedCount((c) => c + 1);
+      setShieldAlertActive(true);
+    });
     controllerRef.current?.fireAstProbeRipple(1);
     window.dispatchEvent(new CustomEvent(STUDIO_EVENTS.mountWorkbench));
   };
 
   const triggerChaos = (mode: ChaosMode) => {
-    setConfig((prev) => ({
-      ...prev,
-      rps: mode === 'cache_stampede' ? Math.max(prev.rps, 45_000) : Math.max(prev.rps, 32_000),
-      redisEnabled: mode === 'cache_stampede' ? false : prev.redisEnabled,
-      chaosMode: mode,
-    }));
+    audioFoleyRef.current?.triggerPageSweep();
+    startTransition(() => {
+      setConfig((prev) => ({
+        ...prev,
+        rps: mode === 'cache_stampede' ? Math.max(prev.rps, 45_000) : Math.max(prev.rps, 32_000),
+        redisEnabled: mode === 'cache_stampede' ? false : prev.redisEnabled,
+        chaosMode: mode,
+      }));
+    });
   };
 
   const handleAutoScale = () => {
-    setShieldAlertActive(false);
-    setConfig((prev) => computeAutoScaleConfig(prev));
+    audioFoleyRef.current?.triggerPageSweep();
+    startTransition(() => {
+      setShieldAlertActive(false);
+      setConfig((prev) => computeAutoScaleConfig(prev));
+    });
   };
 
   const hoveredTierTelemetry = hoverInfo ? telemetry.tierMap[hoverInfo.tierId] : null;
   const activePhaseSpec = getCampusPhaseSpec(directorState.phase);
+  const activeTourStop = getAtriumTourStop(tourState.stopIndex);
   const isVi = locale === 'vi';
 
   const lightingLabel =
@@ -300,13 +448,11 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
           className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-[#b48a3e]/45 bg-[#192340] shadow-xl lg:col-span-8"
         >
           {/* Top Stage Command Bar (Rule 11 solid architectural fill) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#b48a3e]/30 bg-[#161f38] px-3 py-2">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#b48a3e]/30 bg-[#161f38] px-3 py-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <NetworkScaleIcon className="h-4 w-4 shrink-0 text-[#d4af62]" />
-              <span className="font-code text-[11px] font-bold tracking-wider text-[#f5efe4]">
-                {isVi
-                  ? 'ATRIUM PHÂN TÁN OXFORD · KHIÊN AST'
-                  : 'OXFORD CLOUD ATRIUM · AST SHIELD'}
+              <span className="font-code text-[10.5px] font-bold tracking-wider text-[#f5efe4]">
+                {isVi ? 'ATRIUM OXFORD · AST' : 'OXFORD ATRIUM · AST'}
               </span>
 
               {/* Single Unified FPS Pill (Rules 3 & 14: ClientPerfTelemetryGuard) */}
@@ -331,7 +477,7 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                   type="button"
                   data-testid="stage-reset-camera"
                   onClick={() => {
-                    setViewMode('atrium_overview');
+                    startTransition(() => setViewMode('atrium_overview'));
                     controllerRef.current?.resetCamera();
                   }}
                   aria-label="Reset 3D view"
@@ -342,14 +488,16 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
               </div>
             </div>
 
-            {/* Lighting & View Mode Controls (Deterministic Auto-Discovery Targets) */}
+            {/* Lighting, View Mode, Guided Tour & Procedural Foley Controls */}
             <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 data-testid="solaris-lighting-toggle"
                 onClick={() =>
-                  setLightingMode((m) =>
-                    m === 'indigo_scholar' ? 'clerestory_noon' : 'indigo_scholar',
+                  startTransition(() =>
+                    setLightingMode((m) =>
+                      m === 'indigo_scholar' ? 'clerestory_noon' : 'indigo_scholar',
+                    ),
                   )
                 }
                 aria-label={
@@ -357,7 +505,7 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                     ? 'Noon Clerestory Daylight'
                     : 'Indigo Evening Atrium'
                 }
-                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
+                className={`cursor-pointer rounded-md border px-1.5 py-1 font-code text-[10px] font-bold transition ${
                   lightingMode === 'clerestory_noon'
                     ? 'border-[#d4af62] bg-[#b48a3e] text-[#1a120b]'
                     : 'border-[#b48a3e]/45 bg-[#233159] text-[#f5efe4] hover:border-[#d4af62]'
@@ -375,9 +523,12 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
               <button
                 type="button"
                 data-testid="solaris-cam-isometric"
-                onClick={() => setViewMode('atrium_overview')}
-                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
-                  viewMode === 'atrium_overview'
+                onClick={() => {
+                  controllerRef.current?.stopGuidedTour('view_override');
+                  startTransition(() => setViewMode('atrium_overview'));
+                }}
+                className={`cursor-pointer rounded-md border px-1.5 py-1 font-code text-[10px] font-bold transition ${
+                  viewMode === 'atrium_overview' && !tourState.active
                     ? 'border-[#d4af62] bg-[#4a2c20] text-[#f5efe4]'
                     : 'border-[#b48a3e]/30 bg-[#1e294b] text-[#cbd5e1] hover:border-[#d4af62]'
                 }`}
@@ -389,11 +540,16 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                 type="button"
                 data-testid="solaris-view-cutaway"
                 aria-label="Vault Cutaway"
-                onClick={() =>
-                  setViewMode((v) => (v === 'vault_cutaway' ? 'atrium_overview' : 'vault_cutaway'))
-                }
-                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
-                  viewMode === 'vault_cutaway'
+                onClick={() => {
+                  controllerRef.current?.stopGuidedTour('view_override');
+                  startTransition(() =>
+                    setViewMode((v) =>
+                      v === 'vault_cutaway' ? 'atrium_overview' : 'vault_cutaway',
+                    ),
+                  );
+                }}
+                className={`cursor-pointer rounded-md border px-1.5 py-1 font-code text-[10px] font-bold transition ${
+                  viewMode === 'vault_cutaway' && !tourState.active
                     ? 'border-[#10b981] bg-[#059669] text-white'
                     : 'border-[#b48a3e]/35 bg-[#1e294b] text-[#f5efe4] hover:border-[#10b981]'
                 }`}
@@ -404,14 +560,67 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
               <button
                 type="button"
                 data-testid="solaris-cam-data_plane"
-                onClick={() => setViewMode('data_plane')}
-                className={`cursor-pointer rounded-md border px-2 py-1 font-code text-[10px] font-bold transition ${
-                  viewMode === 'data_plane'
+                onClick={() => {
+                  controllerRef.current?.stopGuidedTour('view_override');
+                  startTransition(() => setViewMode('data_plane'));
+                }}
+                className={`cursor-pointer rounded-md border px-1.5 py-1 font-code text-[10px] font-bold transition ${
+                  viewMode === 'data_plane' && !tourState.active
                     ? 'border-[#d4af62] bg-[#4a2c20] text-[#f5efe4]'
                     : 'border-[#b48a3e]/30 bg-[#1e294b] text-[#cbd5e1] hover:border-[#d4af62]'
                 }`}
               >
                 {isVi ? 'Bus Quang' : 'Bus Rail'}
+              </button>
+
+              <button
+                type="button"
+                data-testid="solaris-guided-tour-toggle"
+                aria-pressed={tourState.active}
+                onClick={handleToggleGuidedTour}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-1 font-code text-[10px] font-bold transition ${
+                  tourState.active
+                    ? 'border-[#d4af62] bg-[#b48a3e] text-[#1a120b] shadow-xs'
+                    : 'border-[#d4af62]/55 bg-[#233159] text-[#f5efe4] hover:border-[#d4af62]'
+                }`}
+              >
+                <CompassTourIcon className="h-3 w-3 shrink-0" />
+                <span>
+                  {tourState.active
+                    ? isVi
+                      ? `Tham Quan ${tourState.stopIndex + 1}/4`
+                      : `Tour ${tourState.stopIndex + 1}/4`
+                    : isVi
+                      ? 'Tham Quan'
+                      : 'Tour'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="solaris-audio-foley-toggle"
+                aria-pressed={audioEnabled}
+                onClick={handleToggleAudioFoley}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-1 font-code text-[10px] font-bold transition ${
+                  audioEnabled
+                    ? 'border-emerald-500/80 bg-[#0d2e24] text-emerald-200'
+                    : 'border-[#b48a3e]/35 bg-[#18223d] text-[#cbd5e1] hover:border-[#d4af62] hover:text-[#f5efe4]'
+                }`}
+              >
+                {audioEnabled ? (
+                  <VolumeOnIcon className="h-3 w-3 shrink-0 text-emerald-400" />
+                ) : (
+                  <VolumeOffIcon className="h-3 w-3 shrink-0 text-[#94a3b8]" />
+                )}
+                <span>
+                  {audioEnabled
+                    ? isVi
+                      ? 'Âm Thanh: BẬT'
+                      : 'Sound: ON'
+                    : isVi
+                      ? 'Âm Thanh: TẮT'
+                      : 'Sound: OFF'}
+                </span>
               </button>
             </div>
           </div>
@@ -424,25 +633,66 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
               aria-label="Interactive 3D Oxford Mahogany and Brass 4-Tier Cloud Architecture Atrium"
             />
 
-            {/* Top-Left Live Architectural Status & SLA Pill (Opaque fill) */}
-            <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-1.5">
-              <span
-                data-testid="atrium-hud-status"
-                className="rounded-lg border border-[#b48a3e]/55 bg-[#151e36]/94 px-2.5 py-1 font-code text-[10px] font-bold text-[#f5efe4]"
-              >
-                {lightingLabel} · {viewLabel}
-              </span>
-              <span
-                className={`rounded-lg border px-2.5 py-1 font-code text-[10px] font-extrabold ${
-                  telemetry.overallStatus === 'saturated'
-                    ? 'border-red-500/70 bg-[#3b1219]/94 text-red-200'
-                    : telemetry.overallStatus === 'elevated'
-                      ? 'border-amber-500/70 bg-[#3a2610]/94 text-amber-200'
-                      : 'border-emerald-500/70 bg-[#0d2e24]/94 text-emerald-200'
-                }`}
-              >
-                P99 {telemetry.endToEndP99Ms.toFixed(1)}ms · 503 {telemetry.dropRate503Pct.toFixed(2)}% · REDIS {telemetry.cacheHitRatioPct}%
-              </span>
+            {/* Top Stage Status & Active Guided Tour Waypoint Row (Flex wrap prevents overlap at every viewport!) */}
+            <div className="pointer-events-none absolute inset-x-3 top-3 flex flex-wrap items-start justify-between gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  data-testid="atrium-hud-status"
+                  className="rounded-lg border border-[#b48a3e]/55 bg-[#151e36]/94 px-2.5 py-1 font-code text-[10px] font-bold text-[#f5efe4]"
+                >
+                  {lightingLabel} · {tourState.active ? activeTourStop.shortLabel[locale].toUpperCase() : viewLabel}
+                </span>
+                <span
+                  className={`rounded-lg border px-2.5 py-1 font-code text-[10px] font-extrabold ${
+                    telemetry.overallStatus === 'saturated'
+                      ? 'border-red-500/70 bg-[#3b1219]/94 text-red-200'
+                      : telemetry.overallStatus === 'elevated'
+                        ? 'border-amber-500/70 bg-[#3a2610]/94 text-amber-200'
+                        : 'border-emerald-500/70 bg-[#0d2e24]/94 text-emerald-200'
+                  }`}
+                >
+                  P99 {telemetry.endToEndP99Ms.toFixed(1)}ms · 503 {telemetry.dropRate503Pct.toFixed(2)}% · REDIS {telemetry.cacheHitRatioPct}%
+                </span>
+              </div>
+
+              {tourState.active && (
+                <div
+                  data-testid="atrium-tour-hud"
+                  className="pointer-events-auto flex flex-wrap items-center gap-1.5 rounded-lg border border-[#d4af62]/75 bg-[#151e36]/95 px-2.5 py-1 font-code text-[10px] text-[#f5efe4] shadow-lg"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#d4af62]" />
+                  <span className="font-bold text-[#f5efe4]">{activeTourStop.title[locale]}</span>
+                  <div className="flex items-center gap-0.5">
+                    {ATRIUM_TOUR_STOPS.map((stop) => {
+                      const current = stop.index === tourState.stopIndex;
+                      return (
+                        <button
+                          key={stop.id}
+                          type="button"
+                          data-testid={`tour-stop-${stop.code}`}
+                          onClick={() => handleJumpToTourStop(stop.index)}
+                          aria-label={stop.title[locale]}
+                          className={`cursor-pointer rounded border px-1 py-0.5 text-[9px] font-bold transition ${
+                            current
+                              ? 'border-[#d4af62] bg-[#b48a3e] text-[#1a120b]'
+                              : 'border-[#b48a3e]/40 bg-[#1e294b] text-[#cbd5e1] hover:border-[#d4af62]'
+                          }`}
+                        >
+                          {stop.code}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      data-testid="tour-stop-cancel"
+                      onClick={handleToggleGuidedTour}
+                      className="ml-0.5 cursor-pointer rounded border border-[#b48a3e]/40 bg-[#233159] px-1.5 py-0.5 text-[9px] font-bold text-[#f5efe4] hover:border-rose-400"
+                    >
+                      {isVi ? 'Dừng' : 'Stop'}
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Dynamic 3D Hover Callout (Rule 7: Synchronized live to telemetry, never stale!) */}
@@ -479,8 +729,11 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                       type="button"
                       data-testid={`solaris-tier-${station.tierId}`}
                       onClick={() => {
-                        setSelectedTier(station.tierId);
-                        setConfig((prev) => scaleTierPlusTwo(prev, station.tierId));
+                        audioFoleyRef.current?.triggerPageSweep();
+                        startTransition(() => {
+                          setSelectedTier(station.tierId);
+                          setConfig((prev) => scaleTierPlusTwo(prev, station.tierId));
+                        });
                       }}
                       className={`cursor-pointer rounded-lg border px-1.5 py-0.5 font-code text-[9.5px] font-bold transition sm:px-2 sm:py-1 sm:text-[10px] ${
                         isSaturated
@@ -651,6 +904,7 @@ export const SystemTopology3DStage = memo(function SystemTopology3DStage({
                       key={preset.id}
                       type="button"
                       onClick={() => {
+                        audioFoleyRef.current?.triggerPageSweep();
                         setSliderRps(preset.rps);
                         startTransition(() => setConfig((prev) => ({ ...prev, rps: preset.rps })));
                       }}

@@ -1,4 +1,4 @@
-import { Suspense, lazy, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { CheckCircleIcon, RotateIcon, SolarisMark } from './components/Icons';
@@ -309,57 +309,69 @@ export function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  const levelProgress = useMemo(() => calculateLevelProgress(learner.xp), [learner.xp]);
+  const deferredLearner = useDeferredValue(learner);
+  const levelProgress = useMemo(
+    () => calculateLevelProgress(deferredLearner.xp),
+    [deferredLearner.xp],
+  );
   const deckStats = useMemo(
-    () => computeDeckRetentionStats(FLASHCARD_IDS, learner.sm2States),
-    [learner.sm2States],
+    () => computeDeckRetentionStats(FLASHCARD_IDS, deferredLearner.sm2States),
+    [deferredLearner.sm2States],
   );
 
   const handleToggleLesson = (lessonId: string) => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => {
-      const exists = prev.completedLessons.includes(lessonId);
-      if (exists) {
-        return {
-          ...prev,
-          completedLessons: prev.completedLessons.filter((id) => id !== lessonId),
-        };
-      }
-      return bumpActivity(
-        {
-          ...prev,
-          completedLessons: [...prev.completedLessons, lessonId],
-        },
-        25,
-      );
+    startTransition(() => {
+      setLearner((prev) => {
+        const exists = prev.completedLessons.includes(lessonId);
+        if (exists) {
+          return {
+            ...prev,
+            completedLessons: prev.completedLessons.filter((id) => id !== lessonId),
+          };
+        }
+        return bumpActivity(
+          {
+            ...prev,
+            completedLessons: [...prev.completedLessons, lessonId],
+          },
+          25,
+        );
+      });
     });
   };
 
   const handleToggleCart = (courseId: string) => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => {
-      const inCart = prev.cartCourseIds.includes(courseId);
-      const nextCart = inCart
-        ? prev.cartCourseIds.filter((id) => id !== courseId)
-        : [...prev.cartCourseIds, courseId];
-      return { ...prev, cartCourseIds: nextCart };
+    startTransition(() => {
+      setLearner((prev) => {
+        const inCart = prev.cartCourseIds.includes(courseId);
+        const nextCart = inCart
+          ? prev.cartCourseIds.filter((id) => id !== courseId)
+          : [...prev.cartCourseIds, courseId];
+        return { ...prev, cartCourseIds: nextCart };
+      });
     });
   };
 
   const handleSetCart = (courseIds: string[]) => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => ({ ...prev, cartCourseIds: Array.from(new Set(courseIds)) }));
+    startTransition(() => {
+      setLearner((prev) => ({ ...prev, cartCourseIds: Array.from(new Set(courseIds)) }));
+    });
   };
 
   const handleChallengePassed = (challenge: CodingChallenge, report: CodeGradeReport) => {
     hasHydratedIdbRef.current = true;
     const alreadySolved = learner.solvedChallenges.includes(challenge.id);
-    setLearner((prev) => {
-      const solved = prev.solvedChallenges.includes(challenge.id)
-        ? prev.solvedChallenges
-        : [...prev.solvedChallenges, challenge.id];
-      const bonusXp = prev.solvedChallenges.includes(challenge.id) ? 15 : report.xpAwarded;
-      return bumpActivity({ ...prev, solvedChallenges: solved }, bonusXp);
+    startTransition(() => {
+      setLearner((prev) => {
+        const solved = prev.solvedChallenges.includes(challenge.id)
+          ? prev.solvedChallenges
+          : [...prev.solvedChallenges, challenge.id];
+        const bonusXp = prev.solvedChallenges.includes(challenge.id) ? 15 : report.xpAwarded;
+        return bumpActivity({ ...prev, solvedChallenges: solved }, bonusXp);
+      });
     });
     notify(
       alreadySolved
@@ -374,18 +386,20 @@ export function App() {
 
   const handleQuizCompleted = (domainKey: string, report: QuizGradeReport) => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => {
-      const prevBest = prev.quizBestScores[domainKey] ?? 0;
-      return bumpActivity(
-        {
-          ...prev,
-          quizBestScores: {
-            ...prev.quizBestScores,
-            [domainKey]: Math.max(prevBest, report.scorePct),
+    startTransition(() => {
+      setLearner((prev) => {
+        const prevBest = prev.quizBestScores[domainKey] ?? 0;
+        return bumpActivity(
+          {
+            ...prev,
+            quizBestScores: {
+              ...prev.quizBestScores,
+              [domainKey]: Math.max(prevBest, report.scorePct),
+            },
           },
-        },
-        report.xpAwarded,
-      );
+          report.xpAwarded,
+        );
+      });
     });
     notify(
       locale === 'vi'
@@ -396,40 +410,46 @@ export function App() {
 
   const handleRateFlashcard = (cardId: string, rating: Sm2Rating) => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => {
-      const existing = prev.sm2States[cardId] ?? createInitialSm2State(cardId);
-      const updated = reviewSm2Card(existing, rating);
-      return bumpActivity(
-        {
-          ...prev,
-          sm2States: {
-            ...prev.sm2States,
-            [cardId]: updated,
+    startTransition(() => {
+      setLearner((prev) => {
+        const existing = prev.sm2States[cardId] ?? createInitialSm2State(cardId);
+        const updated = reviewSm2Card(existing, rating);
+        return bumpActivity(
+          {
+            ...prev,
+            sm2States: {
+              ...prev.sm2States,
+              [cardId]: updated,
+            },
           },
-        },
-        rating === 'again' ? 5 : 15,
-      );
+          rating === 'again' ? 5 : 15,
+        );
+      });
     });
   };
 
   const handleResetDeck = () => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => ({ ...prev, sm2States: {} }));
+    startTransition(() => {
+      setLearner((prev) => ({ ...prev, sm2States: {} }));
+    });
     notify(locale === 'vi' ? 'Đã đặt lại lịch ôn SM-2' : 'SM-2 deck schedule reset');
   };
 
   const handleCompleteEnrollment = (courseIds: string[]) => {
     hasHydratedIdbRef.current = true;
-    setLearner((prev) => {
-      const merged = Array.from(new Set([...prev.enrolledCourseIds, ...courseIds]));
-      return bumpActivity(
-        {
-          ...prev,
-          enrolledCourseIds: merged,
-          cartCourseIds: [],
-        },
-        100,
-      );
+    startTransition(() => {
+      setLearner((prev) => {
+        const merged = Array.from(new Set([...prev.enrolledCourseIds, ...courseIds]));
+        return bumpActivity(
+          {
+            ...prev,
+            enrolledCourseIds: merged,
+            cartCourseIds: [],
+          },
+          100,
+        );
+      });
     });
     notify(
       locale === 'vi'
@@ -440,7 +460,9 @@ export function App() {
 
   const handleResetAllProgress = () => {
     hasHydratedIdbRef.current = true;
-    setLearner(createDefaultLearnerState());
+    startTransition(() => {
+      setLearner(createDefaultLearnerState());
+    });
     notify(locale === 'vi' ? 'Đã khôi phục hồ sơ học tập mặc định' : 'Local progress reset to default profile');
   };
 
@@ -529,7 +551,7 @@ export function App() {
               activeTab={renderedTab}
               locale={locale}
               currency={currency}
-              learner={learner}
+              learner={deferredLearner}
               initialVerifyQuery={initialVerifyQuery}
               onSelectTab={handleSelectWorkbenchTabInline}
               onToggleLesson={handleToggleLesson}

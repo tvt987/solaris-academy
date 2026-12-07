@@ -1,4 +1,4 @@
-import { memo, startTransition, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { Locale } from '../types/lms';
 import { tCopy } from '../data/i18n';
 import {
@@ -113,10 +113,12 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
     [],
   );
 
+  const deferredInputs = useDeferredValue(committedInputs);
+  const deferredFleet = useDeferredValue(fleet);
   const activeBlueprint = useMemo(() => getBlueprint(inputs.blueprintId), [inputs.blueprintId]);
   const estimate = useMemo(
-    () => computeCapacityEstimate(committedInputs, fleet),
-    [committedInputs, fleet],
+    () => computeCapacityEstimate(deferredInputs, deferredFleet),
+    [deferredInputs, deferredFleet],
   );
 
   const selectedTier: TierHealth = useMemo(
@@ -194,20 +196,25 @@ export const SystemDesignCapacityLab = memo(function SystemDesignCapacityLab({ l
       );
     }
 
-    setFleet(target);
     const summaryText =
       diffs.length > 0
         ? diffs.join(' · ')
         : locale === 'vi'
           ? 'Tất cả 5 tầng đã đạt ngưỡng an toàn <= 65%'
           : 'All 5 tiers calibrated <= 65% utilization';
-    setAutoScaleSummary(summaryText);
+
+    startTransition(() => {
+      setFleet(target);
+      setAutoScaleSummary(summaryText);
+    });
     onNotify?.(`${sd.autoScaleDiffPrefix} ${summaryText}`);
   };
 
   const handleResetFleet = () => {
-    setFleet({ ...activeBlueprint.baselineFleet });
-    setAutoScaleSummary(null);
+    startTransition(() => {
+      setFleet({ ...activeBlueprint.baselineFleet });
+      setAutoScaleSummary(null);
+    });
   };
 
   const handleCopySpec = async () => {

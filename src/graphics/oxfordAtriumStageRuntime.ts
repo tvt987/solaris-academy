@@ -1,4 +1,14 @@
 import * as THREE from 'three';
+import {
+  advanceGuidedTour,
+  cancelGuidedTour,
+  createInitialTourState,
+  jumpToTourStop as jumpTourState,
+  sampleGuidedTourPose,
+  startGuidedTour as startTourState,
+  type AtriumGuidedTourState,
+  type TourCancelReason,
+} from '../engines/atriumGuidedTour';
 import type { CampusActivityPhaseId } from '../engines/campusActivityDirector';
 import type { TopologyTelemetry, TopologyTierId } from '../engines/systemTopology3dEngine';
 import { ClientPerfTelemetryGuard, type TextContentTarget } from './clientPerfTelemetryGuard';
@@ -16,6 +26,43 @@ import {
 } from './oxfordAtriumPbrAndShaders';
 
 export type AtriumViewMode = 'atrium_overview' | 'vault_cutaway' | 'data_plane' | 'shield_surge';
+
+export interface AtriumRenderBudget {
+  readonly renderTier: 'high-gpu' | 'balanced-swiftshader';
+  readonly shadowMapSize: 512 | 1024;
+  readonly shadowMapType: 'BasicShadowMap' | 'PCFSoftShadowMap';
+  readonly enableLazyBloom: boolean;
+  readonly maxDpr: number;
+  readonly minDprFloor: number;
+}
+
+/**
+ * Deterministic render budget clamping shadows to <= 1024 on GPU and 512 BasicShadowMap on SwiftShader,
+ * and gating lazy EffectComposer/UnrealBloomPass strictly to discrete high-GPU adapters.
+ */
+export function resolveAtriumRenderBudget(
+  isSwiftShader: boolean,
+  isIntegratedGpu: boolean,
+): AtriumRenderBudget {
+  if (isSwiftShader) {
+    return {
+      renderTier: 'balanced-swiftshader',
+      shadowMapSize: 512,
+      shadowMapType: 'BasicShadowMap',
+      enableLazyBloom: false,
+      maxDpr: 0.48,
+      minDprFloor: 0.44,
+    };
+  }
+  return {
+    renderTier: 'high-gpu',
+    shadowMapSize: 1024,
+    shadowMapType: 'PCFSoftShadowMap',
+    enableLazyBloom: !isIntegratedGpu,
+    maxDpr: isIntegratedGpu ? 1.25 : 1.5,
+    minDprFloor: 0.72,
+  };
+}
 
 export interface TvtStageMetrics {
   mode: 'threejs';
@@ -61,6 +108,10 @@ export interface OxfordAtriumStageController {
   fireAstProbeRipple(originIndex?: number): void;
   stepZoom(deltaZoom: number): void;
   resetCamera(): void;
+  startGuidedTour(stopIndex?: number): AtriumGuidedTourState;
+  jumpToTourStop(stopIndex: number): AtriumGuidedTourState;
+  stopGuidedTour(reason?: Exclude<TourCancelReason, 'none'>): AtriumGuidedTourState;
+  getTourState(): AtriumGuidedTourState;
   bindFpsElement(el: TextContentTarget | null): void;
   dispose(): void;
 }
@@ -205,8 +256,9 @@ export function mountOxfordAtriumStage(options: {
   initialTelemetry: TopologyTelemetry;
   onPickTier: (tierId: TopologyTierId) => void;
   onHoverTier?: (hover: AtriumHoverReadout | null) => void;
+  onTourStateChange?: (state: AtriumGuidedTourState) => void;
 }): OxfordAtriumStageController | null {
-  const { container, initialTelemetry, onPickTier, onHoverTier } = options;
+  const { container, initialTelemetry, onPickTier, onHoverTier, onTourStateChange } = options;
 
   const preProbedSwiftShader = probeSoftwareGpuBeforeContext();
 
@@ -231,20 +283,22 @@ export function mountOxfordAtriumStage(options: {
       : null;
   const isSwiftShader = preProbedSwiftShader || detectIsSoftwareGpu(gl);
   const isIntegratedGpu = !isSwiftShader && detectIsIntegratedGpu(gl);
-  const maxDpr = isSwiftShader ? 0.48 : isIntegratedGpu ? 1.25 : 1.5;
-  const minDprFloor = isSwiftShader ? 0.44 : 0.72;
+  const renderBudget = resolveAtriumRenderBudget(isSwiftShader, isIntegratedGpu);
+  const maxDpr = renderBudget.maxDpr;
+  const minDprFloor = renderBudget.minDprFloor;
   let adaptiveDprScale = 1.0;
   let currentDpr = 1.0;
   let slowGpuFrames = 0;
-  const renderTier: 'high-gpu' | 'balanced-swiftshader' = isSwiftShader
-    ? 'balanced-swiftshader'
-    : 'high-gpu';
+  const renderTier: 'high-gpu' | 'balanced-swiftshader' = renderBudget.renderTier;
 
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.08;
   renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = isSwiftShader ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type =
+    renderBudget.shadowMapType === 'BasicShadowMap'
+      ? THREE.BasicShadowMap
+      : THREE.PCFSoftShadowMap;
   renderer.shadowMap.autoUpdate = false;
   renderer.shadowMap.needsUpdate = true;
 
@@ -258,6 +312,48 @@ export function mountOxfordAtriumStage(options: {
   const camera = new THREE.PerspectiveCamera(39, 16 / 10, 0.15, 110);
   camera.position.set(...VIEW_POSES.atrium_overview.pos);
   camera.lookAt(...VIEW_POSES.atrium_overview.target);
+
+  // Lazy discrete-GPU-only optical bloom composer (bypassed cleanly on SwiftShader & integrated GPUs!)
+  interface LazyBloomComposerLike {
+    render(): void;
+    setSize(width: number, height: number): void;
+    setPixelRatio(ratio: number): void;
+    dispose(): void;
+  }
+  let lazyBloomComposer: LazyBloomComposerLike | null = null;
+  let bloomLoadRequested = false;
+
+  const initLazyDiscreteBloom = (): void => {
+    if (!renderBudget.enableLazyBloom || bloomLoadRequested || isDisposed) return;
+    bloomLoadRequested = true;
+    void Promise.all([
+      import('three/examples/jsm/postprocessing/EffectComposer.js'),
+      import('three/examples/jsm/postprocessing/RenderPass.js'),
+      import('three/examples/jsm/postprocessing/UnrealBloomPass.js'),
+      import('three/examples/jsm/postprocessing/OutputPass.js'),
+    ])
+      .then(([composerMod, renderPassMod, bloomPassMod, outputPassMod]) => {
+        if (isDisposed) return;
+        const w = Math.max(280, lastResizeW || 920);
+        const h = Math.max(260, lastResizeH || 600);
+        const composer = new composerMod.EffectComposer(renderer);
+        composer.setPixelRatio(currentDpr);
+        composer.setSize(w, h);
+        composer.addPass(new renderPassMod.RenderPass(scene, camera));
+        const bloomPass = new bloomPassMod.UnrealBloomPass(
+          new THREE.Vector2(w, h),
+          0.24,
+          0.36,
+          0.86,
+        );
+        composer.addPass(bloomPass);
+        composer.addPass(new outputPassMod.OutputPass());
+        lazyBloomComposer = composer;
+      })
+      .catch(() => {
+        // Fallback silently to direct renderer.render(scene, camera)
+      });
+  };
 
   // Wave 13 Unified Perf Telemetry Guard (skipFirstN: 5, Rule 3 + Rule 14)
   const perfGuard = new ClientPerfTelemetryGuard({
@@ -282,7 +378,7 @@ export function mountOxfordAtriumStage(options: {
   const keyLight = new THREE.DirectionalLight('#fff1d6', 2.25);
   keyLight.position.set(8.5, 13.5, 9.5);
   keyLight.castShadow = true;
-  const shadowRes = isSwiftShader ? 512 : 1024;
+  const shadowRes = renderBudget.shadowMapSize;
   keyLight.shadow.mapSize.set(shadowRes, shadowRes);
   keyLight.shadow.camera.near = 2;
   keyLight.shadow.camera.far = 38;
@@ -332,7 +428,10 @@ export function mountOxfordAtriumStage(options: {
   };
 
   // 1. Vaulted Oxford Clerestory Backdrop Dome (eliminates flat solid void)
-  const skyDome = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(44, 48, 24)), skyVaultMat);
+  const skyDome = new THREE.Mesh(
+    trackGeo(new THREE.SphereGeometry(44, isSwiftShader ? 24 : 48, isSwiftShader ? 14 : 24)),
+    skyVaultMat,
+  );
   skyDome.userData.tvtSkyDome = true;
   scene.add(skyDome);
 
@@ -399,7 +498,9 @@ export function mountOxfordAtriumStage(options: {
 
   // Sculpted Oxford Library Rear Colonnade Gallery (10 mahogany pilasters + brass capitals/bases + entablature arc)
   const COLONNADE_COUNT = 10;
-  const colShaftGeo = trackGeo(new THREE.CylinderGeometry(0.24, 0.29, 5.2, 24, 3));
+  const colShaftGeo = trackGeo(
+    new THREE.CylinderGeometry(0.24, 0.29, 5.2, isSwiftShader ? 14 : 24, isSwiftShader ? 1 : 3),
+  );
   normalizeBoxUv(colShaftGeo, 0.45);
   const colonnadeShafts = markHero(
     new THREE.InstancedMesh(colShaftGeo, mats.mahoganyPlinthMat, COLONNADE_COUNT),
@@ -454,7 +555,9 @@ export function mountOxfordAtriumStage(options: {
   scene.add(galleryEntablature);
 
   // Grounded Oxford Atrium Gallery Floor Terrace beneath all 10 colonnade bases, plinth & amphitheater court
-  const galleryFloorGeo = trackGeo(new THREE.CylinderGeometry(12.6, 13.0, 0.24, 32));
+  const galleryFloorGeo = trackGeo(
+    new THREE.CylinderGeometry(12.6, 13.0, 0.24, isSwiftShader ? 22 : 32),
+  );
   galleryFloorGeo.scale(1.0, 1.0, 0.74);
   normalizeBoxUv(galleryFloorGeo, 0.35);
   const galleryFloor = markHero(new THREE.Mesh(galleryFloorGeo, mats.indigoSlateMat));
@@ -742,7 +845,15 @@ export function mountOxfordAtriumStage(options: {
   // ZERO-EVAL AST SECURITY SHIELD DOME (AstFirewallShieldGLSL)
   // ==========================================================================
   const shieldDomeGeo = trackGeo(
-    new THREE.SphereGeometry(7.35, 48, 22, 0, Math.PI * 2, 0, Math.PI * 0.49),
+    new THREE.SphereGeometry(
+      7.35,
+      isSwiftShader ? 28 : 48,
+      isSwiftShader ? 14 : 22,
+      0,
+      Math.PI * 2,
+      0,
+      Math.PI * 0.49,
+    ),
   );
   shieldDomeGeo.scale(1.0, 0.72, 0.49);
   const shieldDome = new THREE.Mesh(shieldDomeGeo, astShieldMat);
@@ -779,16 +890,16 @@ export function mountOxfordAtriumStage(options: {
   scene.add(sparkMesh);
 
   // ==========================================================================
-  // WAVE 18 LIVING OXFORD ATRIUM ACTORS (Professor, Lectern, 4 Scholars, Drone)
+  // WAVE 18/19 LIVING OXFORD ATRIUM ACTORS (Professor, Lectern, 4 Scholars, Drone)
   // ==========================================================================
-  const livingActors = createLivingAtriumActors(mats);
+  const livingActors = createLivingAtriumActors(mats, { isSwiftShader });
   scene.add(livingActors.root);
   for (const obj of livingActors.heroObjects) {
     heroMeshes.push(obj);
   }
 
   // ==========================================================================
-  // State, Camera Rig, Raycast & Rule 13 5-Ray Frustum Line-of-Sight Stencil
+  // State, Camera Rig, Guided Tour, Raycast & Rule 13 5-Ray Frustum LOS Stencil
   // ==========================================================================
   let currentTelemetry = initialTelemetry;
   let lightingMode: AtriumLightingMode = 'indigo_scholar';
@@ -797,6 +908,7 @@ export function mountOxfordAtriumStage(options: {
   let paused = false;
   let shieldAlertActive = false;
   let activityPhase: CampusActivityPhaseId = 'lecture_brief';
+  let tourState: AtriumGuidedTourState = createInitialTourState();
 
   let daylightMix = 0.0;
   let cutMix = 0.0;
@@ -871,11 +983,12 @@ export function mountOxfordAtriumStage(options: {
    * and skyDome, verifying >= 4/5 unobstructed hits on hero-tagged architecture.
    */
   const evaluateHeroLineOfSight = (): void => {
-    const heroCenter =
-      viewMode === 'vault_cutaway'
+    const heroCenter = tourState.active
+      ? scratchVecB.copy(camLookCurrent)
+      : viewMode === 'vault_cutaway'
         ? scratchVecB.set(STATION_ANCHORS.sharded_db.x, PLINTH_TOP_Y + 0.85, STATION_ANCHORS.sharded_db.z)
         : scratchVecB.set(0.0, PLINTH_TOP_Y + 0.55, 0.2);
-    const radius = viewMode === 'vault_cutaway' ? 1.8 : 4.2;
+    const radius = tourState.active ? 1.8 : viewMode === 'vault_cutaway' ? 1.8 : 4.2;
 
     scratchVecA.subVectors(heroCenter, camera.position).normalize();
     scratchRight.crossVectors(scratchVecA, camera.up).normalize();
@@ -979,10 +1092,19 @@ export function mountOxfordAtriumStage(options: {
 
     renderer.setPixelRatio(currentDpr);
     renderer.setSize(w, h, false);
+    lazyBloomComposer?.setPixelRatio(currentDpr);
+    lazyBloomComposer?.setSize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
     cachedCanvasRect = canvas.getBoundingClientRect();
     shadowDirty = true;
+  };
+
+  const cancelTourInternal = (reason: Exclude<TourCancelReason, 'none'>): AtriumGuidedTourState => {
+    if (!tourState.active) return tourState;
+    tourState = cancelGuidedTour(tourState, reason);
+    onTourStateChange?.(tourState);
+    return tourState;
   };
 
   // Pointer Orbit, Hover Callout & Click-to-Scale (+2 Blades) Raycast
@@ -1005,6 +1127,9 @@ export function mountOxfordAtriumStage(options: {
 
   const onPointerMove = (e: PointerEvent) => {
     if (isDragging) {
+      if (tourState.active && Math.hypot(e.clientX - downX, e.clientY - downY) > 4) {
+        cancelTourInternal('manual_drag');
+      }
       orbitYaw = Math.max(-0.95, Math.min(0.95, orbitYaw - (e.clientX - prevDragX) * 0.0055));
       orbitPitch = Math.max(-0.32, Math.min(0.38, orbitPitch + (e.clientY - prevDragY) * 0.004));
       prevDragX = e.clientX;
@@ -1080,6 +1205,9 @@ export function mountOxfordAtriumStage(options: {
       return;
     }
     e.preventDefault();
+    if (tourState.active) {
+      cancelTourInternal('manual_wheel');
+    }
     const factor = e.deltaY > 0 ? 1.08 : 0.92;
     zoomScale = Math.max(0.68, Math.min(1.38, zoomScale * factor));
   };
@@ -1121,7 +1249,7 @@ export function mountOxfordAtriumStage(options: {
     if (isSwiftShader) {
       const now = performance.now();
       const blockedUntil = Math.max(scrollingUntilMs, uiYieldUntilMs);
-      const basePace = isDragging ? 260 : 420;
+      const basePace = tourState.active ? 190 : isDragging ? 260 : 420;
       const waitMs = Math.max(basePace, blockedUntil - now);
       paceTimerId = window.setTimeout(() => {
         paceTimerId = null;
@@ -1134,18 +1262,21 @@ export function mountOxfordAtriumStage(options: {
     }
   };
 
-  const requestImmediateInteractiveFrame = (): void => {
+  const requestImmediateInteractiveFrame = (fastTourStart = false): void => {
     if (isDisposed || isDocHidden || !isInViewport || paused || isExternalPaused) return;
     if (isSwiftShader) {
-      // Yield 450ms on SwiftShader so rapid multi-click & slider bursts resolve in <18ms on rAF #1/#2
-      uiYieldUntilMs = Math.max(uiYieldUntilMs, performance.now() + 450);
+      // Yield briefly on SwiftShader so React commits paint in <16ms, then render interactive frame
+      const yieldDur = fastTourStart ? 130 : 450;
+      uiYieldUntilMs = fastTourStart
+        ? performance.now() + yieldDur
+        : Math.max(uiYieldUntilMs, performance.now() + yieldDur);
       cancelPendingSchedule();
       paceTimerId = window.setTimeout(() => {
         paceTimerId = null;
         if (!isDisposed && !isDocHidden && isInViewport && !paused && !isExternalPaused) {
           rafId = window.requestAnimationFrame(tickFrame);
         }
-      }, 455);
+      }, yieldDur + 5);
       return;
     }
     if (paceTimerId !== null) {
@@ -1157,7 +1288,7 @@ export function mountOxfordAtriumStage(options: {
     }
   };
 
-  const updateSceneForFrame = (dt: number, simDt: number): void => {
+  const updateSceneForFrame = (dt: number, simDt: number, tourStepDt = simDt): void => {
     const tel = currentTelemetry;
 
     // Smooth lighting & cutaway transitions
@@ -1196,27 +1327,40 @@ export function mountOxfordAtriumStage(options: {
       setUniformNum(astShieldMat, 'uProbeRipple', 0);
     }
 
-    // Smooth damped camera pose + orbit + modifier zoom
-    const pose = VIEW_POSES[viewMode];
-    const baseDx = pose.pos[0] - pose.target[0];
-    const baseDy = pose.pos[1] - pose.target[1];
-    const baseDz = pose.pos[2] - pose.target[2];
-    const cosY = Math.cos(orbitYaw);
-    const sinY = Math.sin(orbitYaw);
-    const rotX = baseDx * cosY + baseDz * sinY;
-    const rotZ = -baseDx * sinY + baseDz * cosY;
+    // Smooth damped camera pose: 4-Stop C2 Smoothstep Guided Tour OR interactive orbit/preset
+    if (tourState.active) {
+      const stepped = advanceGuidedTour(tourState, tourStepDt);
+      tourState = stepped.state;
+      sampleGuidedTourPose(tourState, camPosDesired, camLookDesired);
+      camera.position.copy(camPosDesired);
+      camLookCurrent.copy(camLookDesired);
+      camera.lookAt(camLookCurrent);
+      if (stepped.stopChanged) {
+        losDirty = true;
+        onTourStateChange?.(tourState);
+      }
+    } else {
+      const pose = VIEW_POSES[viewMode];
+      const baseDx = pose.pos[0] - pose.target[0];
+      const baseDy = pose.pos[1] - pose.target[1];
+      const baseDz = pose.pos[2] - pose.target[2];
+      const cosY = Math.cos(orbitYaw);
+      const sinY = Math.sin(orbitYaw);
+      const rotX = baseDx * cosY + baseDz * sinY;
+      const rotZ = -baseDx * sinY + baseDz * cosY;
 
-    camLookDesired.set(pose.target[0], pose.target[1], pose.target[2]);
-    camPosDesired.set(
-      pose.target[0] + rotX * zoomScale,
-      Math.max(1.25, pose.target[1] + (baseDy + orbitPitch * 4.5) * zoomScale),
-      pose.target[2] + rotZ * zoomScale,
-    );
+      camLookDesired.set(pose.target[0], pose.target[1], pose.target[2]);
+      camPosDesired.set(
+        pose.target[0] + rotX * zoomScale,
+        Math.max(1.25, pose.target[1] + (baseDy + orbitPitch * 4.5) * zoomScale),
+        pose.target[2] + rotZ * zoomScale,
+      );
 
-    const camAlpha = 1 - Math.exp(-8.5 * dt);
-    camera.position.lerp(camPosDesired, camAlpha);
-    camLookCurrent.lerp(camLookDesired, camAlpha);
-    camera.lookAt(camLookCurrent);
+      const camAlpha = 1 - Math.exp(-8.5 * dt);
+      camera.position.lerp(camPosDesired, camAlpha);
+      camLookCurrent.lerp(camLookDesired, camAlpha);
+      camera.lookAt(camLookCurrent);
+    }
 
     // Update Tier 1: Edge CDN Glass Prisms
     const cdnTier = tel.tierMap.edge_cdn;
@@ -1456,6 +1600,10 @@ export function mountOxfordAtriumStage(options: {
     const dt = Number.isFinite(rawDtSec) && rawDtSec > 0 ? Math.min(0.05, rawDtSec) : 0.016;
     const motionScale = reducedMotion ? 0.25 : 1.0;
     const simDt = dt * motionScale;
+    const tourStepDt =
+      Number.isFinite(rawDtSec) && rawDtSec > 0
+        ? Math.min(isSwiftShader ? 0.65 : 0.05, rawDtSec) * motionScale
+        : simDt;
     simElapsedSec += simDt;
 
     // Smooth hardware-GPU adaptive DPR step-down (never traps real GPU in a timer)
@@ -1482,8 +1630,12 @@ export function mountOxfordAtriumStage(options: {
     if (!isModeRebakeFrame) {
       perfGuard.beginFrame();
     }
-    updateSceneForFrame(dt, simDt);
-    renderer.render(scene, camera);
+    updateSceneForFrame(dt, simDt, tourStepDt);
+    if (lazyBloomComposer) {
+      lazyBloomComposer.render();
+    } else {
+      renderer.render(scene, camera);
+    }
     if (gl2) {
       pendingFence = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl2.flush();
@@ -1634,15 +1786,16 @@ export function mountOxfordAtriumStage(options: {
     // Ignore headless shader prewarm quirks
   }
   // Execute initial warmup + 1 measured steady-state frame (skipFirstN=5)
-  // On SwiftShader, rasterize only the final frame to avoid queueing 6 CPU software renders at T=0.
+  // On SwiftShader: bake initial shadow map on w === 4 (inside warmup skip window) so w === 5
+  // measures steady-state interactive rendering with cached shadows rather than a cold shadow bake.
   for (let w = 0; w < 6; w += 1) {
-    const shouldRender = !isSwiftShader || w === 5;
+    const shouldRender = !isSwiftShader || w >= 4;
     if (shouldRender && shadowDirty && !renderer.shadowMap.autoUpdate) {
       renderer.shadowMap.needsUpdate = true;
       shadowDirty = false;
     }
     perfGuard.beginFrame();
-    updateSceneForFrame(0.016, 0.016);
+    updateSceneForFrame(0.016, 0.016, 0.016);
     if (shouldRender) {
       renderer.render(scene, camera);
       totalSubmittedFrames += 1;
@@ -1650,6 +1803,7 @@ export function mountOxfordAtriumStage(options: {
     perfGuard.endFrame();
     simElapsedSec += 0.016;
   }
+  initLazyDiscreteBloom();
   lastWallMs = performance.now();
   evaluateHeroLineOfSight();
   publishTelemetry();
@@ -1698,6 +1852,9 @@ export function mountOxfordAtriumStage(options: {
         shadowDirty = true;
       }
       if (viewChanged) {
+        if (tourState.active) {
+          cancelTourInternal('view_override');
+        }
         cutMix = viewMode === 'vault_cutaway' ? 1.0 : 0.0;
         setUniformNum(vaultCutawayMat, 'uCutEnabled', cutMix > 0.35 ? 1.0 : 0.0);
         setUniformNum(astShieldMat, 'uOpacityScale', viewMode === 'vault_cutaway' ? 0.1 : 0.24);
@@ -1754,13 +1911,59 @@ export function mountOxfordAtriumStage(options: {
     },
 
     stepZoom(deltaZoom: number) {
+      if (tourState.active) {
+        cancelTourInternal('manual_wheel');
+      }
       zoomScale = Math.max(0.68, Math.min(1.38, zoomScale + deltaZoom));
     },
 
     resetCamera() {
+      if (tourState.active) {
+        cancelTourInternal('view_override');
+      }
       orbitYaw = 0;
       orbitPitch = 0;
       zoomScale = 1.0;
+    },
+
+    startGuidedTour(stopIndex = 0) {
+      if (isDisposed) return tourState;
+      tourState = startTourState(
+        [camera.position.x, camera.position.y, camera.position.z],
+        [camLookCurrent.x, camLookCurrent.y, camLookCurrent.z],
+        stopIndex,
+      );
+      orbitYaw = 0;
+      orbitPitch = 0;
+      zoomScale = 1.0;
+      onTourStateChange?.(tourState);
+      losDirty = true;
+      lastWallMs = performance.now();
+      requestImmediateInteractiveFrame(true);
+      return tourState;
+    },
+
+    jumpToTourStop(stopIndex: number) {
+      if (isDisposed) return tourState;
+      tourState = jumpTourState(
+        tourState,
+        stopIndex,
+        [camera.position.x, camera.position.y, camera.position.z],
+        [camLookCurrent.x, camLookCurrent.y, camLookCurrent.z],
+      );
+      onTourStateChange?.(tourState);
+      losDirty = true;
+      lastWallMs = performance.now();
+      requestImmediateInteractiveFrame(true);
+      return tourState;
+    },
+
+    stopGuidedTour(reason: Exclude<TourCancelReason, 'none'> = 'user_stop') {
+      return cancelTourInternal(reason);
+    },
+
+    getTourState() {
+      return tourState;
     },
 
     bindFpsElement(el: TextContentTarget | null) {
@@ -1803,6 +2006,8 @@ export function mountOxfordAtriumStage(options: {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
 
+      lazyBloomComposer?.dispose();
+      lazyBloomComposer = null;
       perfGuard.dispose();
       pmremRig.dispose();
       livingActors.dispose();

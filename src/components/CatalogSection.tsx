@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { startTransition, useDeferredValue, useMemo, useState } from 'react';
 import type { Course, CourseCategory, Currency, LearnerState, Locale } from '../types/lms';
 import { tCopy } from '../data/i18n';
 import { calculateCourseCompletion } from '../engines/progression';
@@ -92,10 +92,13 @@ export function CatalogSection({
     { id: 'data', label: copy.catalog.filterData },
   ];
 
+  const deferredSearch = useDeferredValue(search);
+  const deferredCategory = useDeferredValue(category);
+
   const filteredCourses = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return courses.filter((course) => {
-      if (category !== 'all' && course.category !== category) return false;
+      if (deferredCategory !== 'all' && course.category !== deferredCategory) return false;
       if (!q) return true;
       const haystack = [
         course.code,
@@ -109,7 +112,7 @@ export function CatalogSection({
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [courses, category, search]);
+  }, [courses, deferredCategory, deferredSearch]);
 
   const expandedCourse = useMemo(
     () => courses.find((c) => c.id === expandedCourseId) ?? null,
@@ -178,7 +181,7 @@ export function CatalogSection({
             <button
               key={f.id}
               type="button"
-              onClick={() => setCategory(f.id)}
+              onClick={() => startTransition(() => setCategory(f.id))}
               className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-all ${
                 active
                   ? 'bg-blue-700 text-white shadow-sm shadow-blue-700/20 dark:bg-blue-600'

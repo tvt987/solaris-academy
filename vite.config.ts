@@ -9,7 +9,15 @@ export default defineConfig({
     chunkSizeWarningLimit: 700,
     modulePreload: {
       resolveDependencies(_filename, deps) {
-        return deps.filter((dep) => !dep.includes('workbench-deep'));
+        return deps.filter(
+          (dep) =>
+            !dep.includes('workbench-deep') &&
+            !dep.includes('ProjectDocsDrawer') &&
+            !dep.includes('postprocessing') &&
+            !dep.includes('three-postprocessing') &&
+            !dep.includes('graphics-aaa') &&
+            !dep.includes('three-'),
+        );
       },
     },
     rollupOptions: {
@@ -17,23 +25,23 @@ export default defineConfig({
         manualChunks(id) {
           const n = id.split('\\').join('/');
           if (
+            n.includes('vite/preload-helper') ||
             n.includes('/node_modules/react/') ||
             n.includes('/node_modules/react-dom/') ||
             n.includes('/node_modules/scheduler/')
           ) {
             return 'react';
           }
+          if (
+            n.includes('/node_modules/three/examples/jsm/postprocessing/') ||
+            n.includes('/node_modules/three/examples/jsm/shaders/')
+          ) {
+            return 'three-postprocessing';
+          }
           if (n.includes('/node_modules/three/')) {
             return 'three';
           }
-          if (
-            n.includes('/src/graphics/') ||
-            n.includes('/src/engines/systemTopology3dEngine') ||
-            n.includes('/src/engines/astPolicyEngine') ||
-            n.includes('/src/engines/progression') ||
-            n.includes('/src/engines/sm2') ||
-            n.includes('/src/components/SystemTopology3DStage')
-          ) {
+          if (n.includes('/src/graphics/')) {
             return 'graphics-aaa';
           }
           if (
